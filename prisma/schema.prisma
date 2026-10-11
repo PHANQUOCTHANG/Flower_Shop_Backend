@@ -86,6 +86,11 @@ model RefreshToken {
   token     String   @unique @db.Text
   expiresAt DateTime @map("expires_at") @db.Timestamptz
   revoked   Boolean  @default(false)
+  // Xoay vòng: token cũ được thay bởi token nào, lúc nào (cửa sổ dung thứ 10 giây cho nhiều tab)
+  replacedByToken String?   @map("replaced_by_token") @db.Text
+  replacedAt      DateTime? @map("replaced_at") @db.Timestamptz
+  userAgent       String?   @map("user_agent") @db.VarChar(255)
+  lastUsedAt      DateTime? @map("last_used_at") @db.Timestamptz
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -118,6 +123,7 @@ model Category {
   description     String? @db.Text
   parentId        String? @map("parent_id")
   thumbnailUrl    String? @map("thumbnail_url") @db.Text
+  thumbnailPublicId String? @map("thumbnail_public_id") @db.VarChar(255)
   sortOrder       Int     @default(0) @map("sort_order")
   status          String  @default("active") @db.VarChar(20)
   metaTitle       String? @map("meta_title") @db.VarChar(255)
@@ -373,6 +379,8 @@ model Chat {
   id            String    @id @default(uuid()) @db.Uuid
   userId        String    @map("user_id")
   adminId       String?   @map("admin_id")
+  // SHOP: hội thoại với nhân viên | AI: hội thoại với trợ lý AI — mỗi khách đúng 1 hội thoại mỗi loại
+  kind          String    @default("SHOP") @db.VarChar(10)
   status        String    @default("open") @db.VarChar(20)
   lastMessageAt DateTime? @map("last_message_at") @db.Timestamptz
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
@@ -382,6 +390,7 @@ model Chat {
   admin    User?     @relation("AdminChats", fields: [adminId], references: [id])
   messages Message[]
 
+  @@unique([userId, kind])
   @@index([userId])
   @@index([status])
   @@index([updatedAt])

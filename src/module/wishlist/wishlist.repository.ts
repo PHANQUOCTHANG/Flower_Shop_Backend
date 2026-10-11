@@ -4,6 +4,7 @@ export interface IWishlistRepository {
   findByUserId(userId: string, page: number, limit: number): Promise<{ items: any[], total: number, page: number, limit: number }>;
   findProductIds(userId: string): Promise<string[]>;
   toggle(userId: string, productId: string): Promise<{ added: boolean }>;
+  productExists(productId: string): Promise<boolean>;
 }
 
 export class WishlistRepository implements IWishlistRepository {
@@ -49,6 +50,13 @@ export class WishlistRepository implements IWishlistRepository {
       select: { productId: true },
     });
     return items.map((i) => i.productId);
+  }
+
+  async productExists(productId: string): Promise<boolean> {
+    const count = await this.prisma.product.count({
+      where: { id: productId, deletedAt: null, status: "active" },
+    });
+    return count > 0;
   }
 
   async toggle(userId: string, productId: string) {

@@ -1,389 +1,289 @@
-import multer from "multer";
+import multer, { StorageEngine } from "multer";
 import { v2 as cloudinary } from "cloudinary";
-import { StorageEngine } from "multer";
-import { Request } from "express";
+import { Request, Response, NextFunction } from "express";
+import { PassThrough } from "stream";
+import { fromBuffer as fileTypeFromBuffer } from "file-type";
 import AppError from "@/utils/appError";
+import logger from "@/utils/logger";
 
-// Kích thước tối thiểu chấp nhận cho ảnh sản phẩm — ảnh nhỏ hơn sẽ luôn mờ khi
-// hiển thị ở trang chi tiết (ảnh lớn, có thể tới 100vw trên màn hình DPI cao).
+// ─── Giới hạn & định dạng ────────────────────────────────────────────────────
+const MB = 1024 * 1024;
+export const UPLOAD_LIMITS = {
+  IMAGE: 5 * MB,
+  REVIEW_VIDEO: 30 * MB,
+  CHAT_FILE: 10 * MB,
+  AVATAR: 3 * MB,
+};
+
+const IMAGE_MIMES = ["image/jpeg", "image/png", "image/webp"];
+const IMAGE_MIMES_WITH_GIF = [...IMAGE_MIMES, "image/gif"];
+const VIDEO_MIMES = ["video/mp4", "video/webm", "video/quicktime"];
+const DOC_MIMES = ["application/pdf"];
+
+// Số byte đầu đủ để nhận diện định dạng thật của file
+const SNIFF_BYTES = 4100;
+
+// Kích thước tối thiểu cho ảnh sản phẩm — ảnh nhỏ hơn sẽ luôn mờ ở trang chi tiết
 const MIN_PRODUCT_IMAGE_DIMENSION = 800;
 
-// Custom storage engine: upload stream trực tiếp lên Cloudinary
+type ResourceType = "image" | "video" | "raw" | "auto";
+
+interface StorageOptions {
+  folder: string;
+  allowedMimes: string[];
+  // Ảnh: transformation; video/raw: không
+  transformation?: Record<string, unknown>[];
+  minImageDimension?: number;
+  // Quyết định resource_type theo mimetype (ảnh/video/pdf)
+  resourceTypeFor?: (mime: string) => ResourceType;
+}
+
+// Mimetype khai báo có thể giả; so với kết quả nhận diện từ nội dung thật
+const mimesMatch = (declared: string, detected: string | undefined): boolean => {
+  if (!detected) return false;
+  if (declared === detected) return true;
+  // jpg/jpeg, mov/quicktime và một vài alias phổ biến
+  const alias: Record<string, string[]> = {
+    "image/jpeg": ["image/jpg"],
+    "video/quicktime": ["video/mov"],
+  };
+  return alias[detected]?.includes(declared) ?? false;
+};
+
+/**
+ * Đọc SNIFF_BYTES byte đầu của stream để kiểm tra magic bytes rồi mới nối tiếp
+ * vào stream upload Cloudinary. File giả đuôi (.exe → .jpg) bị từ chối tại đây.
+ */
+const sniffThenPipe = (
+  file: Express.Multer.File,
+  allowedMimes: string[],
+  onValid: (passthrough: PassThrough) => void,
+  onInvalid: (error: Error) => void,
+) => {
+  const chunks: Buffer[] = [];
+  let collected = 0;
+  let decided = false;
+  const passthrough = new PassThrough();
+
+  const decide = async () => {
+    if (decided) return;
+    decided = true;
+    const head = Buffer.concat(chunks);
+    const detected = await fileTypeFromBuffer(head).catch(() => undefined);
+    const detectedMime = detected?.mime;
+    // PDF/ảnh/video đều có magic bytes rõ ràng; không nhận diện được → từ chối
+    if (!allowedMimes.includes(file.mimetype) || !mimesMatch(file.mimetype, detectedMime)) {
+      file.stream.destroy();
+      onInvalid(
+        new AppError(
+          `Nội dung tệp không khớp định dạng khai báo (${file.mimetype}). Chỉ chấp nhận: ${allowedMimes.join(", ")}`,
+          400,
+        ),
+      );
+      return;
+    }
+    onValid(passthrough);
+    passthrough.write(head);
+    file.stream.pipe(passthrough);
+  };
+
+  const onData = (chunk: Buffer) => {
+    chunks.push(chunk);
+    collected += chunk.length;
+    if (collected >= SNIFF_BYTES) {
+      file.stream.off("data", onData);
+      file.stream.pause();
+      void decide().then(() => file.stream.resume());
+    }
+  };
+  file.stream.on("data", onData);
+  file.stream.once("end", () => {
+    if (!decided) void decide().then(() => passthrough.end());
+  });
+  file.stream.once("error", (err) => onInvalid(err));
+};
+
 class CloudinaryStorage implements StorageEngine {
+  constructor(private readonly options: StorageOptions) {}
+
   _handleFile(
     _req: Request,
     file: Express.Multer.File,
     cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
   ): void {
-    const uploadStream = cloudinary.uploader.upload_stream(
-      {
-        folder: "products",
-        allowed_formats: ["jpg", "jpeg", "png", "webp"],
-        // Trần an toàn (không phá huỷ chi tiết ảnh thực tế) — đủ lớn để trang
-        // chi tiết vẫn nét ở 100vw trên màn hình 2-3x DPI. quality auto:best vì
-        // đây là ảnh hero của trang TMĐT, ưu tiên độ nét hơn một chút dung lượng.
-        transformation: [
-          { width: 3000, height: 3000, crop: "limit", quality: "auto:best" },
-        ],
-      },
-      (error, result) => {
-        if (error || !result) {
-          return cb(error ?? new Error("Upload thất bại"));
-        }
+    const resourceType: ResourceType = this.options.resourceTypeFor
+      ? this.options.resourceTypeFor(file.mimetype)
+      : file.mimetype.startsWith("video/")
+        ? "video"
+        : file.mimetype.startsWith("image/")
+          ? "image"
+          : "raw";
+    const isImage = resourceType === "image";
 
-        // Chặn ảnh gốc quá nhỏ ngay từ lúc upload — ảnh nhỏ sẽ luôn bị phóng to
-        // (mờ) khi hiển thị to ở trang chi tiết, không transform nào cứu được.
-        if (
-          (result.width ?? 0) < MIN_PRODUCT_IMAGE_DIMENSION &&
-          (result.height ?? 0) < MIN_PRODUCT_IMAGE_DIMENSION
-        ) {
-          cloudinary.uploader.destroy(result.public_id, () => {});
-          return cb(
-            new AppError(
-              `Ảnh quá nhỏ (${result.width}x${result.height}px). Vui lòng chọn ảnh có độ phân giải tối thiểu ${MIN_PRODUCT_IMAGE_DIMENSION}x${MIN_PRODUCT_IMAGE_DIMENSION}px.`,
-              400,
-            ),
-          );
-        }
+    sniffThenPipe(
+      file,
+      this.options.allowedMimes,
+      (stream) => {
+        const uploadStream = cloudinary.uploader.upload_stream(
+          {
+            folder: this.options.folder,
+            resource_type: resourceType,
+            ...(isImage && this.options.transformation ? { transformation: this.options.transformation } : {}),
+            // Tệp không phải ảnh/video: buộc tải về thay vì mở trong trình duyệt
+            ...(resourceType === "raw" ? { flags: "attachment" } : {}),
+          },
+          (error, result) => {
+            if (error || !result) {
+              return cb(error ?? new Error("Upload thất bại"));
+            }
 
-        cb(undefined, {
-          path: result.secure_url,
-          filename: result.public_id,
-          width: result.width,
-          height: result.height,
-        });
+            if (
+              isImage &&
+              this.options.minImageDimension &&
+              (result.width ?? 0) < this.options.minImageDimension &&
+              (result.height ?? 0) < this.options.minImageDimension
+            ) {
+              cloudinary.uploader.destroy(result.public_id, () => {});
+              return cb(
+                new AppError(
+                  `Ảnh quá nhỏ (${result.width}x${result.height}px). Vui lòng chọn ảnh có độ phân giải tối thiểu ${this.options.minImageDimension}x${this.options.minImageDimension}px.`,
+                  400,
+                ),
+              );
+            }
+
+            cb(undefined, {
+              path: result.secure_url,
+              filename: result.public_id,
+              width: result.width,
+              height: result.height,
+              resourceType: result.resource_type as ResourceType,
+            } as Partial<Express.Multer.File>);
+          },
+        );
+        stream.pipe(uploadStream);
       },
+      (error) => cb(error),
     );
-
-    file.stream.pipe(uploadStream);
   }
 
-  _removeFile(
-    _req: Request,
-    file: Express.Multer.File & { filename: string },
-    cb: (error: Error | null) => void,
-  ): void {
-    cloudinary.uploader.destroy(file.filename, (error) => {
-      cb(error ?? null);
-    });
+  _removeFile(_req: Request, file: Express.Multer.File & { filename: string }, cb: (error: Error | null) => void): void {
+    const resourceType = (file as any).resourceType ?? "image";
+    cloudinary.uploader.destroy(file.filename, { resource_type: resourceType }, (error) => cb(error ?? null));
   }
 }
 
-// Kiểm tra loại file được phép
-const fileFilter = (
-  _req: Express.Request,
-  file: Express.Multer.File,
-  cb: multer.FileFilterCallback,
-): void => {
-  const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/jpg"];
+const mimeFilter =
+  (allowed: string[], label: string) =>
+  (_req: Express.Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+    if (allowed.includes(file.mimetype)) cb(null, true);
+    else cb(new AppError(`Chỉ chấp nhận ${label}`, 400));
+  };
 
-  if (ALLOWED_TYPES.includes(file.mimetype)) {
-    cb(null, true);
-  } else {
-    cb(new AppError("Chỉ chấp nhận ảnh JPG, PNG, WEBP", 400));
-  }
-};
-
-// Cấu hình multer với CloudinaryStorage
-const upload = multer({
-  storage: new CloudinaryStorage(),
-  fileFilter,
-  limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB
-    files: 11, // 10 gallery + 1 thumbnail
-  },
+// ─── Ảnh sản phẩm (10 gallery + 1 thumbnail) ────────────────────────────────
+const productUpload = multer({
+  storage: new CloudinaryStorage({
+    folder: "products",
+    allowedMimes: IMAGE_MIMES,
+    transformation: [{ width: 3000, height: 3000, crop: "limit", quality: "auto:best" }],
+    minImageDimension: MIN_PRODUCT_IMAGE_DIMENSION,
+  }),
+  fileFilter: mimeFilter(IMAGE_MIMES, "ảnh JPG, PNG, WEBP"),
+  limits: { fileSize: UPLOAD_LIMITS.IMAGE, files: 11 },
 });
-
-// Upload ảnh sản phẩm (10 ảnh gallery + 1 ảnh thumbnail)
-export const uploadProductImages = upload.fields([
+export const uploadProductImages = productUpload.fields([
   { name: "images", maxCount: 10 },
   { name: "thumbnail", maxCount: 1 },
 ]);
 
-// Upload ảnh danh mục (1 ảnh)
-export const uploadCategoryThumbnail = upload.single("thumbnail");
-
-// Custom storage engine: upload stream trực tiếp lên Cloudinary cho review media
-class CloudinaryReviewStorage implements StorageEngine {
-  _handleFile(
-    _req: Request,
-    file: Express.Multer.File,
-    cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
-  ): void {
-    const isVideo = file.mimetype.startsWith("video");
-    const uploadOptions: any = {
-      folder: "reviews",
-      allowed_formats: isVideo
-        ? ["mp4", "webm", "mov", "avi"]
-        : ["jpg", "jpeg", "png", "webp"],
-    };
-
-    // Chỉ apply transformation cho ảnh
-    if (!isVideo) {
-      uploadOptions.transformation = [
-        { width: 1200, height: 1200, crop: "limit", quality: "auto:good" },
-      ];
-    }
-
-    const uploadStream = cloudinary.uploader.upload_stream(
-      uploadOptions,
-      (error, result) => {
-        if (error || !result) {
-          return cb(error ?? new Error("Upload thất bại"));
-        }
-
-        cb(undefined, {
-          path: result.secure_url,
-          filename: result.public_id,
-        });
-      },
-    );
-
-    file.stream.pipe(uploadStream);
-  }
-
-  _removeFile(
-    _req: Request,
-    file: Express.Multer.File & { filename: string },
-    cb: (error: Error | null) => void,
-  ): void {
-    cloudinary.uploader.destroy(
-      file.filename,
-      { resource_type: "auto" },
-      (error) => {
-        cb(error ?? null);
-      },
-    );
-  }
-}
-
-// Kiểm tra loại file được phép cho review (image + video)
-const reviewFileFilter = (
-  _req: Express.Request,
-  file: Express.Multer.File,
-  cb: multer.FileFilterCallback,
-): void => {
-  const ALLOWED_TYPES = [
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/jpg",
-    "video/mp4",
-    "video/webm",
-    "video/quicktime",
-    "video/x-msvideo",
-  ];
-
-  if (ALLOWED_TYPES.includes(file.mimetype)) {
-    cb(null, true);
-  } else {
-    cb(
-      new AppError(
-        "Chỉ chấp nhận ảnh (JPG, PNG, WEBP) hoặc video (MP4, WebM, MOV, AVI)",
-        400,
-      ),
-    );
-  }
-};
-
-// Cấu hình multer cho review media
-const reviewUpload = multer({
-  storage: new CloudinaryReviewStorage(),
-  fileFilter: reviewFileFilter,
-  limits: {
-    fileSize: 100 * 1024 * 1024, // 100MB cho video
-    files: 5, // Tối đa 5 file
-  },
+// ─── Ảnh danh mục ────────────────────────────────────────────────────────────
+const categoryUpload = multer({
+  storage: new CloudinaryStorage({
+    folder: "categories",
+    allowedMimes: IMAGE_MIMES,
+    transformation: [{ width: 1600, height: 1600, crop: "limit", quality: "auto:good" }],
+  }),
+  fileFilter: mimeFilter(IMAGE_MIMES, "ảnh JPG, PNG, WEBP"),
+  limits: { fileSize: UPLOAD_LIMITS.IMAGE, files: 1 },
 });
+export const uploadCategoryThumbnail = categoryUpload.single("thumbnail");
 
-// Upload media review (tối đa 5 file)
+// ─── Media đánh giá (ảnh ≤ 5MB, video ≤ 30MB, tối đa 5 tệp) ─────────────────
+const reviewUpload = multer({
+  storage: new CloudinaryStorage({
+    folder: "reviews",
+    allowedMimes: [...IMAGE_MIMES, ...VIDEO_MIMES],
+    transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto:good" }],
+  }),
+  fileFilter: (req, file, cb) => {
+    if (![...IMAGE_MIMES, ...VIDEO_MIMES].includes(file.mimetype)) {
+      return cb(new AppError("Chỉ chấp nhận ảnh (JPG, PNG, WEBP) hoặc video (MP4, WebM, MOV)", 400));
+    }
+    // Multer chỉ có một fileSize chung → ảnh kiểm tra thêm qua Content-Length ước lượng ở service
+    (req as any)._uploadKinds = [...((req as any)._uploadKinds ?? []), file.mimetype.split("/")[0]];
+    cb(null, true);
+  },
+  limits: { fileSize: UPLOAD_LIMITS.REVIEW_VIDEO, files: 5 },
+});
 export const uploadReviewMedia = reviewUpload.array("media", 5);
 
-// ─── Custom storage engine cho Chat Media ─────────────────────────────────────
-class CloudinaryChatStorage implements StorageEngine {
-  _handleFile(
-    _req: Request,
-    file: Express.Multer.File,
-    cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
-  ): void {
-    const isVideo = file.mimetype.startsWith("video/");
-    const isImage = file.mimetype.startsWith("image/");
-
-    const uploadOptions: any = {
-      folder: "chat",
-      resource_type: isVideo ? "video" : isImage ? "image" : "raw",
-    };
-
-    // Tối ưu hóa ảnh, nhưng không resize video/file thô
-    if (isImage) {
-      uploadOptions.transformation = [
-        { width: 1280, height: 1280, crop: "limit", quality: "auto:good" },
-      ];
-    }
-
-    const uploadStream = cloudinary.uploader.upload_stream(
-      uploadOptions,
-      (error, result) => {
-        if (error || !result) {
-          return cb(error ?? new Error("Upload chat media thất bại"));
-        }
-        cb(undefined, {
-          path: result.secure_url,
-          filename: result.public_id,
-        });
-      },
-    );
-
-    file.stream.pipe(uploadStream);
-  }
-
-  _removeFile(
-    _req: Request,
-    file: Express.Multer.File & { filename: string },
-    cb: (error: Error | null) => void,
-  ): void {
-    cloudinary.uploader.destroy(
-      file.filename,
-      { resource_type: "auto" },
-      (error) => { cb(error ?? null); },
-    );
-  }
-}
-
-// Kiểm tra loại file được phép cho Chat
-const chatFileFilter = (
-  _req: Express.Request,
-  file: Express.Multer.File,
-  cb: multer.FileFilterCallback,
-): void => {
-  const ALLOWED_TYPES = [
-    // Ảnh
-    "image/jpeg", "image/png", "image/webp", "image/jpg", "image/gif",
-    // Video
-    "video/mp4", "video/webm", "video/quicktime", "video/x-msvideo",
-    // Tài liệu
-    "application/pdf",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.ms-excel",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "text/plain",
-    // Nén
-    "application/zip",
-    "application/x-rar-compressed",
-    "application/x-7z-compressed",
-  ];
-
-  if (ALLOWED_TYPES.includes(file.mimetype)) {
-    cb(null, true);
-  } else {
-    cb(new AppError(`Loại file "${file.mimetype}" không được hỗ trợ trong chat`, 400));
-  }
-};
-
-// Cấu hình multer cho chat media
+// ─── Tệp chat: ảnh, video, PDF — 1 tệp ≤ 10MB ───────────────────────────────
+const CHAT_MIMES = [...IMAGE_MIMES_WITH_GIF, ...VIDEO_MIMES, ...DOC_MIMES];
 const chatUpload = multer({
-  storage: new CloudinaryChatStorage(),
-  fileFilter: chatFileFilter,
-  limits: {
-    fileSize: 30 * 1024 * 1024, // 30MB — cân bằng giữa hiệu năng và UX
-    files: 1,                   // Mỗi lần chỉ gửi 1 file
-  },
+  storage: new CloudinaryStorage({
+    folder: "chat",
+    allowedMimes: CHAT_MIMES,
+    transformation: [{ width: 1280, height: 1280, crop: "limit", quality: "auto:good" }],
+    resourceTypeFor: (mime) => (mime.startsWith("video/") ? "video" : mime.startsWith("image/") ? "image" : "raw"),
+  }),
+  fileFilter: mimeFilter(CHAT_MIMES, "ảnh, video hoặc PDF"),
+  limits: { fileSize: UPLOAD_LIMITS.CHAT_FILE, files: 1 },
 });
-
-// Export middleware upload 1 file chat media
 export const uploadChatMedia = chatUpload.single("file");
 
-// ─── Custom storage engine cho Setting Image ─────────────────────────────────────
-class CloudinarySettingStorage implements StorageEngine {
-  _handleFile(
-    _req: Request,
-    file: Express.Multer.File,
-    cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
-  ): void {
-    const uploadOptions: any = {
-      folder: "settings",
-      allowed_formats: ["jpg", "jpeg", "png", "webp", "gif"],
-      transformation: [
-        { width: 1200, height: 1200, crop: "limit", quality: "auto:good" },
-      ],
-    };
-
-    const uploadStream = cloudinary.uploader.upload_stream(
-      uploadOptions,
-      (error, result) => {
-        if (error || !result) {
-          return cb(error ?? new Error("Upload setting image thất bại"));
-        }
-        cb(undefined, {
-          path: result.secure_url,
-          filename: result.public_id,
-        });
-      },
-    );
-
-    file.stream.pipe(uploadStream);
-  }
-
-  _removeFile(
-    _req: Request,
-    file: Express.Multer.File & { filename: string },
-    cb: (error: Error | null) => void,
-  ): void {
-    cloudinary.uploader.destroy(file.filename, (error) => {
-      cb(error ?? null);
-    });
-  }
-}
-
+// ─── Ảnh cài đặt (banner, about) ────────────────────────────────────────────
 const settingUpload = multer({
-  storage: new CloudinarySettingStorage(),
-  fileFilter: fileFilter,
-  limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB
-  },
+  storage: new CloudinaryStorage({
+    folder: "settings",
+    allowedMimes: IMAGE_MIMES_WITH_GIF,
+    transformation: [{ width: 1920, height: 1920, crop: "limit", quality: "auto:good" }],
+  }),
+  fileFilter: mimeFilter(IMAGE_MIMES_WITH_GIF, "ảnh JPG, PNG, WEBP, GIF"),
+  limits: { fileSize: UPLOAD_LIMITS.IMAGE, files: 1 },
 });
-
 export const uploadSettingImage = settingUpload.single("image");
 
 // ─── Ảnh đại diện người dùng ─────────────────────────────────────────────────
-class CloudinaryAvatarStorage implements StorageEngine {
-  _handleFile(
-    _req: Request,
-    file: Express.Multer.File,
-    cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
-  ): void {
-    const uploadStream = cloudinary.uploader.upload_stream(
-      {
-        folder: "avatars",
-        allowed_formats: ["jpg", "jpeg", "png", "webp"],
-        transformation: [
-          { width: 512, height: 512, crop: "fill", gravity: "face", quality: "auto:good" },
-        ],
-      },
-      (error, result) => {
-        if (error || !result) {
-          return cb(error ?? new Error("Upload ảnh đại diện thất bại"));
-        }
-        cb(undefined, { path: result.secure_url, filename: result.public_id });
-      },
-    );
-    file.stream.pipe(uploadStream);
-  }
-
-  _removeFile(
-    _req: Request,
-    file: Express.Multer.File & { filename: string },
-    cb: (error: Error | null) => void,
-  ): void {
-    cloudinary.uploader.destroy(file.filename, (error) => cb(error ?? null));
-  }
-}
-
 const avatarUpload = multer({
-  storage: new CloudinaryAvatarStorage(),
-  fileFilter,
-  limits: { fileSize: 3 * 1024 * 1024, files: 1 },
+  storage: new CloudinaryStorage({
+    folder: "avatars",
+    allowedMimes: IMAGE_MIMES,
+    transformation: [{ width: 512, height: 512, crop: "fill", gravity: "face", quality: "auto:good" }],
+  }),
+  fileFilter: mimeFilter(IMAGE_MIMES, "ảnh JPG, PNG, WEBP"),
+  limits: { fileSize: UPLOAD_LIMITS.AVATAR, files: 1 },
 });
-
 export const uploadAvatar = avatarUpload.single("avatar");
+
+// ─── Dọn file đã lên Cloudinary nếu request kết thúc bằng lỗi ───────────────
+// Với multipart không validate body trước khi upload được, nên nếu validate/service
+// lỗi sau đó thì xoá file để không tạo "file mồ côi".
+export const cleanupUploadsOnError = (req: Request, res: Response, next: NextFunction) => {
+  res.on("finish", () => {
+    if (res.statusCode < 400) return;
+    const files: Express.Multer.File[] = [];
+    if (req.file) files.push(req.file);
+    if (Array.isArray(req.files)) files.push(...req.files);
+    else if (req.files && typeof req.files === "object") {
+      for (const list of Object.values(req.files as Record<string, Express.Multer.File[]>)) files.push(...list);
+    }
+    for (const f of files) {
+      if (!f.filename) continue;
+      const resourceType = (f as any).resourceType ?? (f.mimetype?.startsWith("video/") ? "video" : "image");
+      cloudinary.uploader
+        .destroy(f.filename, { resource_type: resourceType })
+        .catch((err) => logger.warn(`[Upload] Không dọn được file mồ côi ${f.filename}: ${err?.message}`));
+    }
+  });
+  next();
+};

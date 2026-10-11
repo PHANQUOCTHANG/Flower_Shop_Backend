@@ -47,6 +47,8 @@ export class WishlistService implements IWishlistService {
     if (!productId) {
       throw new AppError("Thiếu productId", 400);
     }
+    const exists = await this.repo.productExists(productId);
+    if (!exists) throw new AppError("Sản phẩm không tồn tại hoặc đã ngừng bán", 404);
     return await this.repo.toggle(userId, productId);
   }
 }

@@ -3,15 +3,19 @@ import { getUserId } from "@/helpers/getUserId";
 import asyncHandler from "@/utils/asyncHandler";
 import AppError from "@/utils/appError";
 import { Request, Response } from "express";
+import jwt from "jsonwebtoken";
+import logger from "@/utils/logger";
 
-// Cấu hình Cookie chuẩn cho Production
+const isProd = process.env.NODE_ENV === "production";
+
+// Frontend gọi API qua rewrite của Next (cùng origin) nên "lax" là đủ và an toàn hơn "none".
+// Đặt COOKIE_SAME_SITE=none nếu frontend gọi thẳng backend khác domain.
+const sameSite = ((process.env.COOKIE_SAME_SITE as "lax" | "none" | "strict") || "lax") as "lax" | "none" | "strict";
+
 const getCookieOptions = (expiresAt?: Date) => ({
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production",
-  sameSite: (process.env.NODE_ENV === "production" ? "none" : "lax") as
-    | "none"
-    | "lax"
-    | "strict",
+  secure: isProd || sameSite === "none",
+  sameSite,
   path: "/",
   ...(expiresAt && { expires: expiresAt }),
 });
@@ -19,24 +23,36 @@ const getCookieOptions = (expiresAt?: Date) => ({
 export const clearAuthCookies = (res: Response) => {
   const clearOptions = getCookieOptions();
   res.clearCookie("refreshToken", clearOptions);
-  res.clearCookie("role", clearOptions);
+  res.clearCookie("session", clearOptions);
+  res.clearCookie("role", clearOptions); // cookie cũ (không ký) — xoá cho sạch
 };
 
-// Hàm bổ trợ để gửi Token và User đồng nhất
-const sendAuthResponse = (
-  res: Response,
-  result: any,
-  statusCode: number = 200,
-) => {
-  const expiresAt = result.rememberMe
-    ? result.refreshTokenExpiresAt
-    : undefined;
-  const cookieOptions = getCookieOptions(expiresAt);
+// Cookie "session": JWT ngắn gọn (vai trò + hạn) ký bằng SESSION_COOKIE_SECRET để
+// Next.js proxy xác minh quyền vào /admin mà không tin cookie thô.
+const signSessionCookie = (user: { id: string; role: string }, expiresAt: Date): string | null => {
+  const secret = process.env.SESSION_COOKIE_SECRET;
+  if (!secret) {
+    logger.warn("[Auth] SESSION_COOKIE_SECRET chưa cấu hình — không phát cookie session có ký");
+    return null;
+  }
+  return jwt.sign({ sub: user.id, role: user.role }, secret, {
+    expiresIn: Math.max(60, Math.floor((expiresAt.getTime() - Date.now()) / 1000)),
+  });
+};
 
-  // 1. Refresh Token (Bảo mật cao)
+const userAgentOf = (req: Request) => req.get("user-agent") ?? null;
+
+// Hàm bổ trợ để gửi Token và User đồng nhất
+const sendAuthResponse = (res: Response, result: any, statusCode: number = 200) => {
+  const expiresAt: Date = result.refreshTokenExpiresAt;
+  // Không "remember me" → cookie phiên (mất khi đóng trình duyệt)
+  const cookieOptions = getCookieOptions(result.rememberMe ? expiresAt : undefined);
+
   res.cookie("refreshToken", result.refreshToken, cookieOptions);
 
-  // 2. Role — httpOnly để Next.js proxy đọc, JS/DevTools không sửa được
+  const session = signSessionCookie(result.user, expiresAt);
+  if (session) res.cookie("session", session, cookieOptions);
+  // Tương thích ngược với proxy cũ đọc cookie role (sẽ bỏ khi mọi nơi dùng session)
   res.cookie("role", (result.user?.role ?? "").toUpperCase(), cookieOptions);
 
   return res.status(statusCode).json({
@@ -51,10 +67,7 @@ const sendAuthResponse = (
 // POST | /api/auth/register
 export const register = asyncHandler(async (req: Request, res: Response) => {
   const result = await authService.register(req.body);
-  res.status(201).json({
-    status: "success",
-    message: result.message,
-  });
+  res.status(201).json({ status: "success", message: result.message });
 });
 
 // POST | /api/auth/register/verify
@@ -66,7 +79,7 @@ export const verifyRegister = asyncHandler(async (req: Request, res: Response) =
 
 // POST | /api/auth/login
 export const login = asyncHandler(async (req: Request, res: Response) => {
-  const result = await authService.login(req.body);
+  const result = await authService.login(req.body, userAgentOf(req));
   sendAuthResponse(res, result, 200);
 });
 
@@ -76,7 +89,7 @@ export const googleLogin = asyncHandler(async (req: Request, res: Response) => {
   if (!token || typeof token !== "string") {
     throw new AppError("Token Google không được bỏ trống", 400);
   }
-  const result = await authService.loginWithGoogle(token);
+  const result = await authService.loginWithGoogle(token, userAgentOf(req));
   sendAuthResponse(res, result, 200);
 });
 
@@ -86,17 +99,14 @@ export const refresh = asyncHandler(async (req: Request, res: Response) => {
 
   if (!refreshToken) {
     clearAuthCookies(res);
-    return res.status(401).json({
-      status: "error",
-      message: "Refresh token missing",
-    });
+    return res.status(401).json({ status: "error", message: "Refresh token missing" });
   }
 
   try {
-    const result = await authService.refresh(refreshToken);
+    const result = await authService.refresh(refreshToken, userAgentOf(req));
     sendAuthResponse(res, result, 200);
   } catch (error) {
-    // Cookie hỏng/đã thu hồi → xoá để proxy không chuyển hướng vòng lặp về trang chủ
+    // Cookie hỏng/đã thu hồi → xoá để proxy không chuyển hướng vòng lặp
     if (error instanceof AppError && (error.statusCode === 401 || error.statusCode === 403)) {
       clearAuthCookies(res);
     }
@@ -114,11 +124,13 @@ export const logout = asyncHandler(async (req: Request, res: Response) => {
   }
 
   clearAuthCookies(res);
+  res.status(200).json({ status: "success", data: null });
+});
 
-  res.status(200).json({
-    status: "success",
-    data: null,
-  });
+// GET | /api/auth/me — hồ sơ + quyền của người đang đăng nhập
+export const me = asyncHandler(async (req: Request, res: Response) => {
+  const data = await authService.me(getUserId(req));
+  res.status(200).json({ status: "success", data });
 });
 
 // POST | /api/auth/forgot-password/send-otp
@@ -144,21 +156,17 @@ export const verifyOtp = asyncHandler(async (req: Request, res: Response) => {
 });
 
 // POST | /api/auth/forgot-password/reset-password
-export const resetPassword = asyncHandler(
-  async (req: Request, res: Response) => {
-    await authService.resetPassword(req.body);
-    res.status(200).json({
-      status: "success",
-      message: "Đặt lại mật khẩu thành công. Vui lòng đăng nhập lại.",
-    });
-  },
-);
+export const resetPassword = asyncHandler(async (req: Request, res: Response) => {
+  await authService.resetPassword(req.body);
+  res.status(200).json({
+    status: "success",
+    message: "Đặt lại mật khẩu thành công. Vui lòng đăng nhập lại.",
+  });
+});
 
 // POST | /api/auth/change-password
-export const changePassword = asyncHandler(
-  async (req: Request, res: Response) => {
-    const userId = getUserId(req);
-    await authService.changePassword(userId, req.body);
-    res.status(204).send();
-  },
-);
+export const changePassword = asyncHandler(async (req: Request, res: Response) => {
+  const userId = getUserId(req);
+  await authService.changePassword(userId, req.body);
+  res.status(204).send();
+});

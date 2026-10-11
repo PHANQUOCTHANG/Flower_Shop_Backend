@@ -5,7 +5,7 @@ import { z } from "zod";
 import validationMiddleware from "@/middleware/validate.middleware";
 import { requireAuth } from "@/middleware/auth.middleware";
 import { uploadReviewMedia } from "@/middleware/upload.middleware";
-import { apiActionRateLimiter } from "@/middleware/rateLimiter.middleware";
+import { apiActionRateLimiter, uploadRateLimiter } from "@/middleware/rateLimiter.middleware";
 
 const router = Router();
 
@@ -39,7 +39,8 @@ router.post(
   "/",
   requireAuth,
   apiActionRateLimiter,
-  uploadReviewMedia,                              // upload file lên Cloudinary
+  uploadRateLimiter,
+  uploadReviewMedia,                              // upload file lên Cloudinary (file mồ côi được dọn nếu request lỗi)
   validationMiddleware(CreateReviewSchema, "body"), // validate text fields sau upload
   reviewController.createReview,
 );

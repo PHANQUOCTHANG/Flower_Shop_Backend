@@ -17,6 +17,8 @@ import { startOrderWorker } from "@/module/order/order.worker";
 import { startCampaignStatusWorker } from "@/module/campaign/campaign.worker";
 import { setupSwagger } from "@/config/swagger";
 import { closeQueues } from "@/config/queue";
+import { cleanupUploadsOnError } from "@/middleware/upload.middleware";
+import { refreshTokenRepository } from "@/config/container";
 import logger from "@/utils/logger";
 
 const PORT = process.env.PORT || 5000;
@@ -63,6 +65,9 @@ app.get("/health", async (_req, res) => {
   }
 });
 
+// Xoá file đã lên Cloudinary nếu request multipart kết thúc bằng lỗi (tránh file mồ côi)
+app.use(cleanupUploadsOnError);
+
 clientRoute(app);
 
 // Global Error Handler
@@ -86,6 +91,15 @@ async function startServer() {
   initSocket(httpServer);
   workers = startOrderWorker();
   campaignWorker = startCampaignStatusWorker();
+
+  // Dọn refresh token hết hạn/đã thu hồi mỗi ngày
+  const cleanTokens = () =>
+    refreshTokenRepository
+      .deleteExpired()
+      .then((n) => n > 0 && logger.info(`[Auth] Đã dọn ${n} refresh token hết hạn`))
+      .catch((err) => logger.warn(`[Auth] Dọn refresh token lỗi: ${err.message}`));
+  setTimeout(cleanTokens, 60_000).unref();
+  setInterval(cleanTokens, 24 * 60 * 60 * 1000).unref();
 
   httpServer.listen(PORT, () => {
     logger.info(`⚡ Server running at http://localhost:${PORT}`);

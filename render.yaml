@@ -5,12 +5,20 @@ services:
     region: singapore
     plan: free
     buildCommand: npm install --include=dev && npm run build
-    startCommand: npm start
+    # Áp dụng migration trước khi khởi động
+    startCommand: npx prisma migrate deploy && npm start
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 5000
+      - key: TZ
+        value: Asia/Ho_Chi_Minh
+      - key: TRUST_PROXY_HOPS
+        value: 1
+      - key: COOKIE_SAME_SITE
+        value: lax
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL
@@ -20,6 +28,8 @@ services:
       - key: JWT_REFRESH_SECRET
         sync: false
       - key: JWT_RESET_SECRET
+        sync: false
+      - key: SESSION_COOKIE_SECRET
         sync: false
       - key: CORS_ORIGINS
         sync: false
@@ -40,4 +50,30 @@ services:
       - key: EMAIL_SENDER_NAME
         sync: false
       - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: VNP_TMN_CODE
+        sync: false
+      - key: VNP_HASH_SECRET
+        sync: false
+      - key: VNP_URL
+        sync: false
+      - key: VNP_API_URL
+        sync: false
+      - key: VNP_RETURN_URL
+        sync: false
+      - key: ZLP_APP_ID
+        sync: false
+      - key: ZLP_KEY1
+        sync: false
+      - key: ZLP_KEY2
+        sync: false
+      - key: ZLP_ENDPOINT
+        sync: false
+      - key: ZLP_QUERY_ENDPOINT
+        sync: false
+      - key: ZLP_CALLBACK_URL
+        sync: false
+      - key: ZLP_REDIRECT_URL
         sync: false

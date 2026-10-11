@@ -22,6 +22,8 @@ declare global {
         // Kích thước thật của ảnh trả về từ Cloudinary sau upload (CloudinaryStorage gắn vào)
         width?: number;
         height?: number;
+        // Loại tài nguyên Cloudinary để xoá đúng (image | video | raw)
+        resourceType?: "image" | "video" | "raw" | "auto";
       }
     }
   }

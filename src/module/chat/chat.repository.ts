@@ -25,32 +25,17 @@ export interface IChatRepository {
 export class ChatRepository implements IChatRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
+  // Mỗi khách đúng một hội thoại mỗi loại (unique userId+kind) — upsert nên 2 request
+  // song song không tạo 2 hội thoại
   async getOrCreateChat(
     userId: string,
     adminId: string | null = null,
   ): Promise<Chat> {
-    const whereCondition: any = { userId };
-
-    if (adminId === AIService.AI_ID) {
-      // Tìm chat của AI
-      whereCondition.adminId = AIService.AI_ID;
-    } else {
-      // Tìm chat với Admin (adminId = null hoặc là ID của Admin thật, loại trừ AI)
-      whereCondition.OR = [
-        { adminId: null },
-        { adminId: { not: AIService.AI_ID } },
-      ];
-    }
-
-    const existing = await this.prisma.chat.findFirst({
-      where: whereCondition,
-      orderBy: { createdAt: "desc" },
-    });
-
-    if (existing) return existing;
-
-    return this.prisma.chat.create({
-      data: { userId, adminId, status: "open" },
+    const kind = adminId === AIService.AI_ID ? "AI" : "SHOP";
+    return this.prisma.chat.upsert({
+      where: { userId_kind: { userId, kind } },
+      update: {},
+      create: { userId, adminId: kind === "AI" ? AIService.AI_ID : null, kind, status: "open" },
     });
   }
 
@@ -123,8 +108,7 @@ export class ChatRepository implements IChatRepository {
 
     const where: any = {
       messages: { some: {} },
-      // FIX #2: Loại trừ chat AI khỏi inbox admin, nhưng vẫn phải giữ lại các chat chưa có admin (adminId = null)
-      OR: [{ adminId: null }, { adminId: { not: AIService.AI_ID } }],
+      kind: "SHOP", // Hội thoại AI không vào inbox nhân viên
     };
 
     if (query.search) {

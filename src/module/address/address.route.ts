@@ -1,26 +1,36 @@
 import { Router } from "express";
 import * as addressController from "./address.controller";
+import validationMiddleware from "@/middleware/validate.middleware";
+import { CreateAddressSchema, UpdateAddressSchema } from "./address.request";
+import { IdParamSchema } from "@/utils/validation";
 
 const addressRouter = Router();
-
-// ─── Routes ────────────────────────────────────────────────────────────────
 
 // GET /addresses - Lấy danh sách tất cả địa chỉ
 addressRouter.get("/", addressController.getAddresses);
 
 // GET /addresses/:id - Lấy chi tiết một địa chỉ
-addressRouter.get("/:id", addressController.getAddress);
+addressRouter.get("/:id", validationMiddleware(IdParamSchema, "params"), addressController.getAddress);
 
 // POST /addresses - Tạo mới một địa chỉ
-addressRouter.post("/", addressController.createAddress);
+addressRouter.post("/", validationMiddleware(CreateAddressSchema), addressController.createAddress);
 
 // PATCH /addresses/:id - Cập nhật một địa chỉ
-addressRouter.patch("/:id", addressController.updateAddress);
+addressRouter.patch(
+  "/:id",
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(UpdateAddressSchema),
+  addressController.updateAddress,
+);
 
 // DELETE /addresses/:id - Xóa một địa chỉ
-addressRouter.delete("/:id", addressController.deleteAddress);
+addressRouter.delete("/:id", validationMiddleware(IdParamSchema, "params"), addressController.deleteAddress);
 
 // PATCH /addresses/:id/set-default - Đặt địa chỉ làm mặc định
-addressRouter.patch("/:id/set-default", addressController.setDefaultAddress);
+addressRouter.patch(
+  "/:id/set-default",
+  validationMiddleware(IdParamSchema, "params"),
+  addressController.setDefaultAddress,
+);
 
 export default addressRouter;

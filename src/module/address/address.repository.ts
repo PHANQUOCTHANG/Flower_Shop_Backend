@@ -123,18 +123,14 @@ export class AddressRepository implements IAddressRepository {
     });
   }
 
-  // Đặt một địa chỉ làm mặc định (tự động bỏ default của các cái khác)
+  // Đặt một địa chỉ làm mặc định (tự động bỏ default của các cái khác) — trong một transaction
   async setDefault(id: string, userId: string): Promise<Address> {
-    // Bỏ default của tất cả địa chỉ khác của user
-    await this.prisma.address.updateMany({
-      where: { userId, isDefault: true },
-      data: { isDefault: false },
-    });
-
-    // Đặt địa chỉ này thành mặc định
-    return this.prisma.address.update({
-      where: { id },
-      data: { isDefault: true },
+    return this.prisma.$transaction(async (tx) => {
+      await tx.address.updateMany({
+        where: { userId, isDefault: true, id: { not: id } },
+        data: { isDefault: false },
+      });
+      return tx.address.update({ where: { id }, data: { isDefault: true } });
     });
   }
 

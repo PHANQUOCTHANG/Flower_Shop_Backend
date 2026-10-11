@@ -1,8 +1,11 @@
 import { PrismaClient, RefreshToken } from "@prisma/client";
 
 export interface IRefreshTokenRepository {
-  create(data: { userId: string; token: string; expiresAt: Date }): Promise<RefreshToken>;
+  create(data: { userId: string; token: string; expiresAt: Date; userAgent?: string | null }): Promise<RefreshToken>;
   findValid(token: string): Promise<RefreshToken | null>;
+  findByToken(token: string): Promise<RefreshToken | null>;
+  // Xoay vòng: thu hồi token cũ và ghi nhớ token thay thế (cho cửa sổ dung thứ)
+  rotate(oldToken: string, newToken: string): Promise<void>;
   revoke(token: string): Promise<void>;
   revokeAllByUser(userId: string): Promise<void>;
   findByUserId(userId: string): Promise<RefreshToken[]>;
@@ -16,13 +19,15 @@ export class RefreshTokenRepository implements IRefreshTokenRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
   // Tạo token mới cho một phiên; KHÔNG xoá phiên của thiết bị khác
-  async create(data: { userId: string; token: string; expiresAt: Date }): Promise<RefreshToken> {
+  async create(data: { userId: string; token: string; expiresAt: Date; userAgent?: string | null }): Promise<RefreshToken> {
     const created = await this.prisma.refreshToken.create({
       data: {
         userId: data.userId,
         token: data.token,
         expiresAt: data.expiresAt,
         revoked: false,
+        userAgent: data.userAgent?.slice(0, 255) ?? null,
+        lastUsedAt: new Date(),
       },
     });
 
@@ -46,15 +51,21 @@ export class RefreshTokenRepository implements IRefreshTokenRepository {
   // Token chưa bị thu hồi và còn hạn
   async findValid(token: string): Promise<RefreshToken | null> {
     return this.prisma.refreshToken.findFirst({
-      where: {
-        token,
-        revoked: false,
-        expiresAt: { gt: new Date() },
-      },
+      where: { token, revoked: false, expiresAt: { gt: new Date() } },
     });
   }
 
-  // Thu hồi một token cụ thể (đăng xuất / xoay vòng)
+  async findByToken(token: string): Promise<RefreshToken | null> {
+    return this.prisma.refreshToken.findUnique({ where: { token } });
+  }
+
+  async rotate(oldToken: string, newToken: string): Promise<void> {
+    await this.prisma.refreshToken.updateMany({
+      where: { token: oldToken },
+      data: { revoked: true, replacedByToken: newToken, replacedAt: new Date(), lastUsedAt: new Date() },
+    });
+  }
+
   async revoke(token: string): Promise<void> {
     await this.prisma.refreshToken.updateMany({
       where: { token },
@@ -62,7 +73,6 @@ export class RefreshTokenRepository implements IRefreshTokenRepository {
     });
   }
 
-  // Thu hồi toàn bộ phiên của user (đổi mật khẩu, bị khoá, đổi quyền)
   async revokeAllByUser(userId: string): Promise<void> {
     await this.prisma.refreshToken.updateMany({
       where: { userId, revoked: false },

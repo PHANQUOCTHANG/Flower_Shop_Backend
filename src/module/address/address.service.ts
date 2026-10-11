@@ -93,10 +93,12 @@ export class AddressService implements IAddressService {
     userId: string,
     data: CreateAddressRequest,
   ): Promise<AddressResponse> {
-    // Validate định dạng số điện thoại (10-11 chữ số)
-    if (!/^[0-9]{10,11}$/.test(data.phone.replace(/\D/g, ""))) {
-      throw new AppError("Số điện thoại không hợp lệ", 400);
-    }
+    // Tối đa 10 địa chỉ mỗi tài khoản
+    const count = await this.repository.countByUserId(userId);
+    if (count >= 10) throw new AppError("Bạn chỉ có thể lưu tối đa 10 địa chỉ", 400);
+
+    // Địa chỉ đầu tiên luôn là mặc định
+    if (count === 0) data = { ...data, isDefault: true };
 
     // Tạo địa chỉ mới (repository tự động xử lý logic default)
     const address = await this.repository.create(userId, data);
@@ -123,11 +125,6 @@ export class AddressService implements IAddressService {
     const existingAddress = await this.repository.findById(id);
     if (!existingAddress) {
       throw new AppError("Địa chỉ không tồn tại", 404);
-    }
-
-    // Validate số điện thoại nếu có cập nhật
-    if (data.phone && !/^[0-9]{10,11}$/.test(data.phone.replace(/\D/g, ""))) {
-      throw new AppError("Số điện thoại không hợp lệ", 400);
     }
 
     const address = await this.repository.update(id, userId, data);

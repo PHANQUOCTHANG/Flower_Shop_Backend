@@ -15,6 +15,7 @@ import { AuthResponseDto } from "./auth.response";
 import { setCache, deleteCache } from "@/utils/cache";
 import { OAuth2Client } from "google-auth-library";
 import { User } from "@prisma/client";
+import { permissionsOf } from "@/config/permissions";
 
 // Kết quả nội bộ — thêm refreshTokenExpiresAt để controller set cookie chính xác
 interface AuthResult {
@@ -28,13 +29,29 @@ interface AuthResult {
 export interface IAuthService {
   register(dto: RegisterRequest): Promise<{ message: string }>;
   verifyRegistration(email: string, otp: string): Promise<AuthResponseDto>;
-  login(dto: LoginRequest): Promise<AuthResponseDto>;
-  loginWithGoogle(idToken: string): Promise<AuthResponseDto>;
-  refresh(refreshToken: string): Promise<AuthResponseDto>;
+  login(dto: LoginRequest, userAgent?: string | null): Promise<AuthResponseDto>;
+  loginWithGoogle(idToken: string, userAgent?: string | null): Promise<AuthResponseDto>;
+  refresh(refreshToken: string, userAgent?: string | null): Promise<AuthResponseDto>;
   logout(refreshToken: string, accessToken?: string): Promise<void>;
   resetPassword(dto: ResetPasswordRequest): Promise<void>;
   changePassword(userId: string, dto: ChangePasswordRequest): Promise<void>;
+  me(userId: string): Promise<MeResponse>;
 }
+
+export interface MeResponse {
+  id: string;
+  fullName: string;
+  email: string;
+  role: string;
+  phone: string | null;
+  avatar: string | null;
+  hasPassword: boolean;
+  permissions: string[];
+  createdAt: string;
+}
+
+// Cửa sổ dung thứ khi xoay vòng refresh token (nhiều tab refresh gần như cùng lúc)
+const ROTATION_GRACE_MS = 10_000;
 
 // Một chỗ duy nhất quyết định tài khoản có được đăng nhập/giữ phiên hay không
 export const assertUserCanLogin = (user: User | null): User => {
@@ -114,7 +131,7 @@ export class AuthService implements IAuthService {
     return this.toAuthResponse(await this.generateAuthResult(activated, false));
   }
 
-  async login(dto: LoginRequest): Promise<AuthResponseDto> {
+  async login(dto: LoginRequest, userAgent?: string | null): Promise<AuthResponseDto> {
     const user = await this.userRepo.findByEmail(dto.email);
     if (!user || !user.password) {
       throw new AppError("Email hoặc mật khẩu không chính xác", 401);
@@ -134,10 +151,10 @@ export class AuthService implements IAuthService {
 
     await this.userRepo.updateById(user.id, { lastLogin: new Date() }).catch(() => null);
 
-    return this.toAuthResponse(await this.generateAuthResult(user, !!dto.rememberMe));
+    return this.toAuthResponse(await this.generateAuthResult(user, !!dto.rememberMe, userAgent));
   }
 
-  async loginWithGoogle(idToken: string): Promise<AuthResponseDto> {
+  async loginWithGoogle(idToken: string, userAgent?: string | null): Promise<AuthResponseDto> {
     const clientId = process.env.GOOGLE_CLIENT_ID;
     if (!clientId) {
       throw new AppError("Google Client ID chưa được cấu hình", 500);
@@ -195,10 +212,10 @@ export class AuthService implements IAuthService {
     assertUserCanLogin(user);
     await this.userRepo.updateById(user.id, { lastLogin: new Date() }).catch(() => null);
 
-    return this.toAuthResponse(await this.generateAuthResult(user, true));
+    return this.toAuthResponse(await this.generateAuthResult(user, true, userAgent));
   }
 
-  async refresh(refreshToken: string): Promise<AuthResponseDto> {
+  async refresh(refreshToken: string, userAgent?: string | null): Promise<AuthResponseDto> {
     if (!refreshToken) throw new AppError("Không tìm thấy Refresh Token", 401);
 
     const refreshSecret = process.env.JWT_REFRESH_SECRET;
@@ -211,16 +228,45 @@ export class AuthService implements IAuthService {
     }
 
     // Luôn tra DB (token có index unique) — không tin cache để thu hồi có hiệu lực ngay
-    const stored = await this.refreshRepo.findValid(refreshToken);
+    const stored = await this.refreshRepo.findByToken(refreshToken);
     if (!stored) throw new AppError("Phiên làm việc hết hạn", 401);
+
+    // Token đã bị xoay vòng: nhiều tab cùng refresh trong vài giây → trả lại token mới
+    // đã cấp thay vì đăng xuất; dùng lại sau cửa sổ dung thứ → coi là bị đánh cắp.
+    if (stored.revoked && stored.replacedByToken && stored.replacedAt) {
+      const ageMs = Date.now() - stored.replacedAt.getTime();
+      if (ageMs <= ROTATION_GRACE_MS) {
+        const replacement = await this.refreshRepo.findValid(stored.replacedByToken);
+        const user = await this.userRepo.findById(stored.userId);
+        if (replacement && user) {
+          assertUserCanLogin(user);
+          return this.toAuthResponse(this.issueAccessToken(user, replacement.token, replacement.expiresAt, !!decoded.rememberMe));
+        }
+      } else {
+        await this.refreshRepo.revokeAllByUser(stored.userId);
+        throw new AppError("Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại", 401);
+      }
+    }
+
+    if (stored.revoked || stored.expiresAt <= new Date()) {
+      throw new AppError("Phiên làm việc hết hạn", 401);
+    }
 
     const user = await this.userRepo.findById(stored.userId);
     // Tài khoản bị khoá/xoá/hạ quyền → phiên cũ không được gia hạn
     assertUserCanLogin(user);
 
-    await this.refreshRepo.revoke(refreshToken);
+    const result = await this.generateAuthResult(user!, !!decoded.rememberMe, userAgent);
+    await this.refreshRepo.rotate(refreshToken, result.refreshToken);
+    return this.toAuthResponse(result);
+  }
 
-    return this.toAuthResponse(await this.generateAuthResult(user!, !!decoded.rememberMe));
+  // Cấp access token mới cho refresh token hiện có (không xoay vòng)
+  private issueAccessToken(user: User, refreshToken: string, refreshTokenExpiresAt: Date, rememberMe: boolean): AuthResult {
+    const accessSecret = process.env.JWT_SECRET;
+    if (!accessSecret) throw new AppError("Lỗi cấu hình JWT", 500);
+    const accessToken = jwt.sign({ userId: user.id, role: user.role, rememberMe }, accessSecret, { expiresIn: "15m" });
+    return { accessToken, refreshToken, refreshTokenExpiresAt, user, rememberMe };
   }
 
   async logout(refreshToken: string, accessToken?: string): Promise<void> {
@@ -317,6 +363,21 @@ export class AuthService implements IAuthService {
     ]);
   }
 
+  async me(userId: string): Promise<MeResponse> {
+    const user = assertUserCanLogin(await this.userRepo.findById(userId));
+    return {
+      id: user.id,
+      fullName: user.fullName,
+      email: user.email,
+      role: user.role,
+      phone: user.phone,
+      avatar: user.avatar,
+      hasPassword: !!user.password,
+      permissions: permissionsOf(user.role),
+      createdAt: user.createdAt.toISOString(),
+    };
+  }
+
   private toAuthResponse(result: AuthResult): AuthResponseDto {
     return AuthResponseDto.from(
       result.user,
@@ -327,7 +388,7 @@ export class AuthService implements IAuthService {
     );
   }
 
-  private async generateAuthResult(user: User, rememberMe = false): Promise<AuthResult> {
+  private async generateAuthResult(user: User, rememberMe = false, userAgent?: string | null): Promise<AuthResult> {
     const accessSecret = process.env.JWT_SECRET;
     const refreshSecret = process.env.JWT_REFRESH_SECRET;
     if (!accessSecret || !refreshSecret) {
@@ -355,6 +416,7 @@ export class AuthService implements IAuthService {
       userId: userIdStr,
       token: refreshToken,
       expiresAt: refreshTokenExpiresAt,
+      userAgent,
     });
 
     return { accessToken, refreshToken, refreshTokenExpiresAt, user, rememberMe };

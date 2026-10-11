@@ -2,6 +2,25 @@ import { Request, Response, NextFunction } from "express";
 import AppError from "@/utils/appError";
 import logger from "@/utils/logger";
 import { Prisma } from "@prisma/client";
+import { MulterError } from "multer";
+
+// Lỗi upload (multer) → 413 quá dung lượng, 400 sai số lượng/định dạng
+function handleMulterError(err: MulterError): AppError {
+  switch (err.code) {
+    case "LIMIT_FILE_SIZE":
+      return new AppError("Tệp vượt quá dung lượng cho phép", 413);
+    case "LIMIT_FILE_COUNT":
+    case "LIMIT_UNEXPECTED_FILE":
+      return new AppError("Số lượng tệp hoặc trường tệp không hợp lệ", 400);
+    case "LIMIT_PART_COUNT":
+    case "LIMIT_FIELD_KEY":
+    case "LIMIT_FIELD_VALUE":
+    case "LIMIT_FIELD_COUNT":
+      return new AppError("Dữ liệu tải lên không hợp lệ", 400);
+    default:
+      return new AppError("Tải tệp lên thất bại", 400);
+  }
+}
 
 export interface IGlobalError extends Error {
   statusCode?: number;
@@ -40,8 +59,12 @@ export function globalErrorHandler(
 ) {
   let error: IGlobalError = err;
 
+  // Lỗi upload
+  if (err instanceof MulterError) {
+    error = handleMulterError(err);
+  }
   // Prisma Known Error
-  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+  else if (err instanceof Prisma.PrismaClientKnownRequestError) {
     error = handlePrismaError(err);
   }
   // Prisma Validation Error

@@ -7,7 +7,10 @@
         "start": "node dist/server.js",
         "dev": "nodemon --exec ts-node -r tsconfig-paths/register src/server.ts",
         "build": "tsc && tsc-alias",
-        "serve": "node dist/server.js"
+        "serve": "node dist/server.js",
+        "db:seed": "ts-node -r tsconfig-paths/register prisma/seed.ts",
+        "typecheck": "tsc --noEmit -p tsconfig.json",
+        "sanitize:descriptions": "ts-node -r tsconfig-paths/register scripts/sanitize-product-descriptions.ts"
     },
     "keywords": [],
     "author": "",
@@ -39,6 +42,7 @@
         "dotenv": "^17.2.3",
         "express": "^5.1.0",
         "express-rate-limit": "^8.3.2",
+        "file-type": "^16.5.4",
         "google-auth-library": "^10.9.0",
         "groq-sdk": "^1.1.2",
         "helmet": "^8.1.0",

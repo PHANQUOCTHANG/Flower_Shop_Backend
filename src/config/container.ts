@@ -76,7 +76,7 @@ import {
 } from "@/module/notification/notification.service";
 
 // Refresh Token (khai báo sớm — UserService cần để thu hồi phiên khi khoá/đổi quyền)
-const refreshTokenRepository: IRefreshTokenRepository =
+export const refreshTokenRepository: IRefreshTokenRepository =
   new RefreshTokenRepository(prisma);
 
 // User

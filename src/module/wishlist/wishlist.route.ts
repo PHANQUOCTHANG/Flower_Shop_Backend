@@ -1,10 +1,16 @@
 import { Router } from "express";
+import { z } from "zod";
 import * as wishlistController from "./wishlist.controller";
+import validationMiddleware from "@/middleware/validate.middleware";
+import { apiActionRateLimiter } from "@/middleware/rateLimiter.middleware";
 
 const router = Router();
 
-// requireAuth đã được apply tại index.route.ts (app.use("/wishlist", requireAuth, wishlistRoute))
-// nên không cần khai báo lại ở đây
+const ToggleWishlistSchema = z.object({
+  productId: z.string().uuid("ID sản phẩm không hợp lệ"),
+});
+
+// requireAuth đã được apply tại index.route.ts
 
 // Lấy danh sách sản phẩm yêu thích (có phân trang)
 router.get("/", wishlistController.getWishlist);
@@ -13,6 +19,6 @@ router.get("/", wishlistController.getWishlist);
 router.get("/ids", wishlistController.getWishlistIds);
 
 // Toggle thêm/xóa khỏi wishlist
-router.post("/toggle", wishlistController.toggleWishlist);
+router.post("/toggle", apiActionRateLimiter, validationMiddleware(ToggleWishlistSchema), wishlistController.toggleWishlist);
 
 export default router;
