@@ -345,3 +345,45 @@ const settingUpload = multer({
 });
 
 export const uploadSettingImage = settingUpload.single("image");
+
+// ─── Ảnh đại diện người dùng ─────────────────────────────────────────────────
+class CloudinaryAvatarStorage implements StorageEngine {
+  _handleFile(
+    _req: Request,
+    file: Express.Multer.File,
+    cb: (error?: any, info?: Partial<Express.Multer.File>) => void,
+  ): void {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: "avatars",
+        allowed_formats: ["jpg", "jpeg", "png", "webp"],
+        transformation: [
+          { width: 512, height: 512, crop: "fill", gravity: "face", quality: "auto:good" },
+        ],
+      },
+      (error, result) => {
+        if (error || !result) {
+          return cb(error ?? new Error("Upload ảnh đại diện thất bại"));
+        }
+        cb(undefined, { path: result.secure_url, filename: result.public_id });
+      },
+    );
+    file.stream.pipe(uploadStream);
+  }
+
+  _removeFile(
+    _req: Request,
+    file: Express.Multer.File & { filename: string },
+    cb: (error: Error | null) => void,
+  ): void {
+    cloudinary.uploader.destroy(file.filename, (error) => cb(error ?? null));
+  }
+}
+
+const avatarUpload = multer({
+  storage: new CloudinaryAvatarStorage(),
+  fileFilter,
+  limits: { fileSize: 3 * 1024 * 1024, files: 1 },
+});
+
+export const uploadAvatar = avatarUpload.single("avatar");

@@ -1,10 +1,8 @@
-import { Queue, QueueEvents } from "bullmq";
+import { Queue } from "bullmq";
 import IORedis from "ioredis";
+import logger from "@/utils/logger";
 
 // ─── Singleton Redis connection cho BullMQ ───────────────────────────────────
-// Tạo MỘT kết nối duy nhất được chia sẻ cho Queue, QueueEvents, và Worker
-// → Giảm đáng kể số lệnh PING/AUTH/CONFIG gửi tới Upstash
-
 let _redisInstance: IORedis | null = null;
 
 export const getBullMQRedis = (): IORedis => {
@@ -15,76 +13,46 @@ export const getBullMQRedis = (): IORedis => {
 
   _redisInstance = new IORedis(redisUrl, {
     maxRetriesPerRequest: null, // Bắt buộc với BullMQ
-    enableReadyCheck: false,   // BullMQ tự xử lý
-    // Bỏ rejectUnauthorized: false → dùng TLS đúng chuẩn
+    enableReadyCheck: false,
     tls: isSecure ? {} : undefined,
-    retryStrategy: (times) => {
-      // Tăng dần thời gian kết nối lại, tối đa 15 giây để tránh bị Upstash spam log
-      return Math.min(times * 1000, 15000);
-    },
+    retryStrategy: (times) => Math.min(times * 1000, 15000),
   });
 
   _redisInstance.on("error", (err) => {
-    // Chỉ log, không crash — BullMQ tự retry kết nối
-    console.error("[BullMQ Redis] Connection error:", err.message);
+    logger.error(`[BullMQ Redis] Connection error: ${err.message}`);
   });
 
   return _redisInstance;
 };
 
-// ─── Dead-Letter Queue ────────────────────────────────────────────────────────
-// Job checkout thất bại sau tất cả lần retry → chuyển vào DLQ để xem xét thủ công
-export const orderDLQ = new Queue("order-dlq", {
-  connection: getBullMQRedis(),
-  defaultJobOptions: {
-    removeOnComplete: { age: 7 * 24 * 3600 }, // Giữ 7 ngày trong DLQ
-    removeOnFail: false,
-  },
-});
+// Chỉ còn 2 queue (QĐ-1 GĐ1: checkout chạy đồng bộ, không qua hàng đợi):
+// - payment-expiry: job trễ huỷ đơn chờ thanh toán online quá hạn
+// - email: gửi email có retry/backoff, không chặn request
 
-// ─── Main Order Queue ─────────────────────────────────────────────────────────
-export const orderQueue = new Queue("process-checkout", {
-  connection: getBullMQRedis(), // Dùng singleton, không tạo connection mới
+export const PAYMENT_EXPIRY_QUEUE = "payment-expiry";
+export const EMAIL_QUEUE = "email";
+
+export const paymentExpiryQueue = new Queue(PAYMENT_EXPIRY_QUEUE, {
+  connection: getBullMQRedis(),
   defaultJobOptions: {
     attempts: 3,
-    backoff: { type: "exponential", delay: 2000 },
-    removeOnComplete: { age: 3600, count: 100 }, // Giảm count: 500 → 100 (tiết kiệm bộ nhớ Redis)
+    backoff: { type: "exponential", delay: 10_000 },
+    removeOnComplete: { age: 3600, count: 100 },
     removeOnFail: { age: 86400 },
   },
 });
 
-// ─── Queue Events ─────────────────────────────────────────────────────────────
-export const orderQueueEvents = new QueueEvents("process-checkout", {
-  connection: getBullMQRedis(), // Dùng cùng singleton
-});
-
-// ─── VNPay Cleanup Queue ──────────────────────────────────────────────────────
-// Hủy các đơn pending_payment sau 15 phút nếu VNPay không callback
-export const vnpayCleanupQueue = new Queue("vnpay-cleanup", {
+export const emailQueue = new Queue(EMAIL_QUEUE, {
   connection: getBullMQRedis(),
   defaultJobOptions: {
-    attempts: 2,
-    backoff: { type: "fixed", delay: 5000 },
-    removeOnComplete: { age: 3600 },
+    attempts: 3,
+    backoff: { type: "exponential", delay: 5_000 },
+    removeOnComplete: { age: 3600, count: 200 },
     removeOnFail: { age: 86400 },
   },
 });
 
-// ─── ZaloPay Cleanup Queue ────────────────────────────────────────────────────
-// Hủy các đơn pending_payment sau 15 phút nếu ZaloPay không callback
-export const zalopayCleanupQueue = new Queue("zalopay-cleanup", {
-  connection: getBullMQRedis(),
-  defaultJobOptions: {
-    attempts: 2,
-    backoff: { type: "fixed", delay: 5000 },
-    removeOnComplete: { age: 3600 },
-    removeOnFail: { age: 86400 },
-  },
-});
-
-// ─── Campaign Status Sync Queue ───────────────────────────────────────────────
-// Job lặp lại mỗi phút, tự chuyển trạng thái campaign theo thời gian
-// (SCHEDULED→ACTIVE, ACTIVE→ENDED) — không phát socket, chỉ cập nhật DB.
+// Giữ cho campaign.worker (sẽ bỏ ở GĐ5 khi suy trạng thái từ startDate/endDate)
 export const campaignStatusQueue = new Queue("campaign-status-sync", {
   connection: getBullMQRedis(),
   defaultJobOptions: {
@@ -92,3 +60,11 @@ export const campaignStatusQueue = new Queue("campaign-status-sync", {
     removeOnFail: { age: 86400 },
   },
 });
+
+export const closeQueues = async () => {
+  await Promise.allSettled([paymentExpiryQueue.close(), emailQueue.close(), campaignStatusQueue.close()]);
+  if (_redisInstance) {
+    await _redisInstance.quit().catch(() => _redisInstance?.disconnect());
+    _redisInstance = null;
+  }
+};

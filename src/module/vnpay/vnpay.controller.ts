@@ -2,65 +2,76 @@ import { Request, Response } from "express";
 import { vnpayService, orderService } from "@/config/container";
 import asyncHandler from "@/utils/asyncHandler";
 import logger from "@/utils/logger";
+import { getClientUrl } from "@/module/auth/email/email.service";
+
+const resultPage = (orderId: string | undefined, extra: Record<string, string>) => {
+  const params = new URLSearchParams({ ...(orderId ? { id: orderId } : {}), ...extra });
+  return `${getClientUrl()}/order-completed?${params.toString()}`;
+};
 
 /**
  * [GET] /api/v1/vnpay/return
- * VNPay redirect user về đây sau khi thanh toán xong
- * → Verify checksum → xác nhận thanh toán → redirect user về frontend /order-completed
+ * VNPay chuyển hướng trình duyệt khách về đây sau khi thanh toán.
+ * Trang kết quả đọc trạng thái thật từ API — query string chỉ để điều hướng.
  */
 export const vnpayReturn = asyncHandler(async (req: Request, res: Response) => {
   const query = req.query as Record<string, string>;
   const result = vnpayService.verifyReturnUrl(query);
 
-  // Lấy CLIENT_URL từ env (lấy URL đầu tiên trong danh sách)
-  const clientUrls = (process.env.CLIENT_URL || "http://localhost:3000").split(",");
-  const clientUrl = clientUrls[0].trim();
-
-  if (result.isValid && result.responseCode === "00") {
-    // Thanh toán thành công → xác nhận đơn hàng (đề phòng IPN chưa tới)
-    try {
-      await orderService.confirmOnlinePayment("vnpay", result.orderId, result.amount);
-      logger.info(`[VNPay Return] Thanh toán thành công — orderId: ${result.orderId}`);
-    } catch (error: any) {
-      // Nếu đã confirm rồi (IPN đến trước) thì bỏ qua
-      logger.info(`[VNPay Return] Order đã được xử lý trước đó — orderId: ${result.orderId}`);
-    }
-    return res.redirect(`${clientUrl}/order-completed?id=${result.orderId}&vnpay=success`);
-  } else {
-    // Thanh toán thất bại hoặc bị hủy
-    logger.warn(`[VNPay Return] Thanh toán thất bại — orderId: ${result.orderId}, responseCode: ${result.responseCode}`);
-    return res.redirect(`${clientUrl}/order-completed?id=${result.orderId}&vnpay=failed&code=${result.responseCode}`);
+  if (!result.isValid) {
+    logger.warn(`[VNPay Return] Checksum không hợp lệ — txnRef: ${result.txnRef}`);
+    return res.redirect(resultPage(undefined, { gateway: "vnpay", result: "invalid" }));
   }
+
+  if (result.responseCode === "00") {
+    const confirm = await orderService.confirmOnlinePayment("vnpay", result.txnRef, result.amount, result.transactionNo, query);
+    logger.info(`[VNPay Return] txnRef=${result.txnRef} → ${confirm.outcome}`);
+    return res.redirect(resultPage(confirm.order?.id, { gateway: "vnpay" }));
+  }
+
+  // Thất bại / khách huỷ: đánh dấu giao dịch FAILED, giữ đơn để thanh toán lại
+  await orderService.markPaymentFailed(result.txnRef, query);
+  const payment = await orderService.getOrderIdByTxnRef(result.txnRef);
+  logger.warn(`[VNPay Return] Thanh toán thất bại — txnRef: ${result.txnRef}, code: ${result.responseCode}`);
+  return res.redirect(resultPage(payment ?? undefined, { gateway: "vnpay", result: "failed", code: result.responseCode }));
 });
 
 /**
  * [GET] /api/v1/vnpay/ipn
- * VNPay gọi server-to-server để thông báo kết quả thanh toán
- * → Verify checksum → xác nhận thanh toán → cập nhật DB, gửi email, thông báo admin
+ * Mã trả về theo chuẩn VNPay: 00 thành công, 01 không tìm thấy đơn, 02 đã xác nhận,
+ * 04 sai số tiền, 97 sai chữ ký, 99 lỗi khác.
  */
 export const vnpayIpn = asyncHandler(async (req: Request, res: Response) => {
   const query = req.query as Record<string, string>;
   const result = vnpayService.verifyIpn(query);
 
   if (!result.isValid) {
-    logger.warn(`[VNPay IPN] Checksum không hợp lệ — orderId: ${result.orderId}`);
+    logger.warn(`[VNPay IPN] Checksum không hợp lệ — txnRef: ${result.txnRef}`);
     return res.status(200).json({ RspCode: "97", Message: "Checksum failed" });
   }
 
-  if (result.responseCode === "00") {
-    // Thanh toán thành công → xác nhận đơn hàng hoàn tất
-    try {
-      await orderService.confirmOnlinePayment("vnpay", result.orderId, result.amount);
-      logger.info(`[VNPay IPN] Xác nhận thanh toán thành công — orderId: ${result.orderId}, transactionNo: ${result.transactionNo}`);
-      return res.status(200).json({ RspCode: "00", Message: "Success" });
-    } catch (error: any) {
-      logger.error(`[VNPay IPN] Lỗi xử lý — orderId: ${result.orderId}: ${error.message}`);
-      return res.status(200).json({ RspCode: "99", Message: "Unknown error" });
-    }
-  } else {
-    // Thanh toán thất bại — không cập nhật gì
-    logger.warn(`[VNPay IPN] Giao dịch thất bại — orderId: ${result.orderId}, responseCode: ${result.responseCode}`);
+  if (result.responseCode !== "00") {
+    await orderService.markPaymentFailed(result.txnRef, query);
+    logger.warn(`[VNPay IPN] Giao dịch thất bại — txnRef: ${result.txnRef}, code: ${result.responseCode}`);
     return res.status(200).json({ RspCode: "00", Message: "Confirm Success" });
   }
-});
 
+  try {
+    const confirm = await orderService.confirmOnlinePayment("vnpay", result.txnRef, result.amount, result.transactionNo, query);
+    logger.info(`[VNPay IPN] txnRef=${result.txnRef} → ${confirm.outcome}`);
+    switch (confirm.outcome) {
+      case "SUCCESS":
+      case "PAID_AFTER_CANCEL":
+        return res.status(200).json({ RspCode: "00", Message: "Success" });
+      case "ALREADY_CONFIRMED":
+        return res.status(200).json({ RspCode: "02", Message: "Order already confirmed" });
+      case "NOT_FOUND":
+        return res.status(200).json({ RspCode: "01", Message: "Order not found" });
+      case "AMOUNT_MISMATCH":
+        return res.status(200).json({ RspCode: "04", Message: "Invalid amount" });
+    }
+  } catch (error: any) {
+    logger.error(`[VNPay IPN] Lỗi xử lý — txnRef: ${result.txnRef}: ${error.message}`);
+    return res.status(200).json({ RspCode: "99", Message: "Unknown error" });
+  }
+});

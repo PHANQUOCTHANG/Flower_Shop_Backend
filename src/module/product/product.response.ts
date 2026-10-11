@@ -24,6 +24,10 @@ export class ProductResponseDto {
   deletedAt: string | null;
   images: any[];
   categories: any[];
+  // Giá sale hiệu lực (ghép lúc trả về bởi SalePricingService — không lưu trong cache sản phẩm)
+  salePrice: number | null = null;
+  campaignEndsAt: string | null = null;
+  saleRemaining: number | null = null;
 
   constructor(
     product: Product & {

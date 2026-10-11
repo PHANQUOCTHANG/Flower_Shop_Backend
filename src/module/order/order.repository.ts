@@ -1,35 +1,33 @@
-import { PrismaClient, Order, Prisma, OrderStatus, PaymentStatus } from "@prisma/client";
+import {
+  PrismaClient,
+  Order,
+  Prisma,
+  OrderStatus,
+  PaymentStatus,
+  Payment,
+  OrderStatusHistory,
+} from "@prisma/client";
 import { IPaginatedResult } from "@/utils/query";
 import { OrderQuery } from "./order.type";
 import { getSearchPattern } from "@/utils/searchUtils";
 
-
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface DashboardStats {
-  // KPI thẻ tổng quan (tháng hiện tại)
   currentMonth: {
     totalRevenue: number;
     totalOrders: number;
     newCustomers: number;
     pendingOrders: number;
   };
-  // KPI tháng trước (để tính % so sánh)
   prevMonth: {
     totalRevenue: number;
     totalOrders: number;
     newCustomers: number;
     pendingOrders: number;
   };
-  // Doanh thu theo từng ngày trong tháng hiện tại
   revenueByDay: { date: string; revenue: number; orders: number }[];
-  // Phân bố danh mục sản phẩm (theo số lượng bán)
-  categoryDistribution: {
-    name: string;
-    quantity: number;
-    percentage: number;
-  }[];
-  // Top sản phẩm bán chạy nhất tháng hiện tại
+  categoryDistribution: { name: string; quantity: number; percentage: number }[];
   topProducts: {
     productId: string;
     name: string;
@@ -39,217 +37,310 @@ export interface DashboardStats {
   }[];
 }
 
-export interface IOrderRepository {
-  findFirst(params: { where: Prisma.OrderWhereInput }): Promise<Order | null>;
-  createOrder(data: any, cartId?: string): Promise<Order>;
-  findAll(query: OrderQuery): Promise<IPaginatedResult<Order>>;
-  findById(id: string): Promise<any | null>;
-  findByUserId(
-    userId: string,
-    query: OrderQuery,
-  ): Promise<IPaginatedResult<Order>>;
-  updateStatus(id: string, status: OrderStatus): Promise<Order | null>;
-  updatePaymentStatus(id: string, paymentStatus: PaymentStatus): Promise<Order | null>;
-  updateOrderItemReviewStatus(
-    orderId: string,
-    productId: string,
-    isReview: boolean,
-  ): Promise<any | null>;
-  findOrderItemByOrderAndProduct(
-    orderId: string,
-    productId: string,
-  ): Promise<any | null>;
-  findAllCustomers(
-    query: any,
-  ): Promise<IPaginatedResult<any> | { newCustomersThisMonth: number }>;
-  getDashboardStats(): Promise<DashboardStats>;
+export type ActorType = "CUSTOMER" | "ADMIN" | "SYSTEM";
+
+export interface TransitionActor {
+  type: ActorType;
+  id?: string | null;
 }
+
+// Dòng hàng đưa vào transaction tạo đơn. Nếu có campaignItemId + limit, repo sẽ
+// cố "giữ suất"; không giữ được → tính giá gốc (originalPrice).
+export interface CreateOrderLine {
+  productId: string;
+  quantity: number;
+  unitPrice: number; // giá áp dụng (đã sale nếu có)
+  originalPrice: number; // giá gốc để fallback khi hết suất
+  campaignItemId?: string | null;
+  productName?: string | null;
+  productThumbnail?: string | null;
+  productSku?: string | null;
+}
+
+export interface CreateOrderInput {
+  userId: string;
+  shippingAddress: string;
+  shippingPhone: string;
+  paymentMethod: string;
+  name?: string | null;
+  note?: string | null;
+  status: OrderStatus;
+  idempotencyKey?: string | null;
+  items: CreateOrderLine[];
+  // Giao dịch thanh toán khởi tạo cùng đơn (txnRef sinh từ orderCode ở callback)
+  payment: {
+    gateway: string;
+    buildTxnRef: (orderCode: string) => string;
+    expiresAt?: Date | null;
+  };
+  // Xoá các dòng giỏ tương ứng trong cùng transaction (COD/chuyển khoản)
+  clearCartId?: string | null;
+  actor: TransitionActor;
+}
+
+export interface CreateOrderResult {
+  order: OrderWithRelations;
+  // Dòng nào bị tính giá gốc vì hết suất flash sale
+  saleFallbackProductIds: string[];
+}
+
+export type OrderWithRelations = Prisma.OrderGetPayload<{
+  include: {
+    items: { include: { product: { select: { name: true; thumbnailUrl: true; slug: true } } } };
+    user: { select: { id: true; fullName: true; email: true; phone: true } };
+    payments: true;
+    history: true;
+  };
+}>;
+
+const ORDER_INCLUDE = {
+  items: {
+    include: { product: { select: { name: true, thumbnailUrl: true, slug: true } } },
+  },
+  user: { select: { id: true, fullName: true, email: true, phone: true } },
+  payments: { orderBy: { createdAt: "asc" as const } },
+  history: { orderBy: { createdAt: "asc" as const } },
+} satisfies Prisma.OrderInclude;
+
+export class TransitionConflictError extends Error {
+  constructor(message = "Trạng thái đơn hàng đã thay đổi, vui lòng tải lại") {
+    super(message);
+    this.name = "TransitionConflictError";
+  }
+}
+
+export interface IOrderRepository {
+  createOrder(input: CreateOrderInput): Promise<CreateOrderResult>;
+  findByIdempotencyKey(userId: string, key: string): Promise<OrderWithRelations | null>;
+  findFirst(params: { where: Prisma.OrderWhereInput }): Promise<Order | null>;
+  findAll(query: OrderQuery): Promise<IPaginatedResult<Order>>;
+  findById(id: string): Promise<OrderWithRelations | null>;
+  findByUserId(userId: string, query: OrderQuery): Promise<IPaginatedResult<Order>>;
+  // Chuyển trạng thái nguyên tử: chỉ thành công khi trạng thái hiện tại thuộc `from`
+  transition(
+    orderId: string,
+    from: OrderStatus[],
+    to: OrderStatus,
+    actor: TransitionActor,
+    reason?: string | null,
+    extra?: Prisma.OrderUpdateManyMutationInput,
+  ): Promise<OrderWithRelations>;
+  updatePaymentStatus(
+    id: string,
+    paymentStatus: PaymentStatus,
+    extra?: Prisma.OrderUpdateInput,
+  ): Promise<Order | null>;
+  // Hoàn suất flash sale đã giữ cho các dòng của đơn
+  releaseSaleQuota(orderId: string): Promise<void>;
+  // Payments
+  createPayment(data: {
+    orderId: string;
+    gateway: string;
+    txnRef: string;
+    amount: number;
+    expiresAt?: Date | null;
+  }): Promise<Payment>;
+  findPaymentByTxnRef(txnRef: string): Promise<(Payment & { order: OrderWithRelations }) | null>;
+  findLatestPayment(orderId: string): Promise<Payment | null>;
+  // Đánh dấu giao dịch thành công — chỉ 1 trong các lời gọi song song thắng (count = 1)
+  markPaymentSuccess(
+    paymentId: string,
+    data: { gatewayTxnNo?: string | null; rawPayload?: unknown },
+  ): Promise<boolean>;
+  updatePayment(paymentId: string, data: Prisma.PaymentUpdateInput): Promise<Payment>;
+  expirePendingPayments(orderId: string): Promise<void>;
+  // Đơn chờ thanh toán quá hạn (phương án dự phòng khi job hẹn giờ không chạy)
+  findExpiredPendingPaymentOrders(before: Date, limit?: number): Promise<Order[]>;
+  updateOrderItemReviewStatus(orderId: string, productId: string, isReview: boolean): Promise<any | null>;
+  findOrderItemByOrderAndProduct(orderId: string, productId: string): Promise<any | null>;
+  findAllCustomers(query: any): Promise<any>;
+  getDashboardStats(): Promise<DashboardStats>;
+  addHistory(entry: {
+    orderId: string;
+    fromStatus: string | null;
+    toStatus: string;
+    actor: TransitionActor;
+    reason?: string | null;
+  }): Promise<OrderStatusHistory>;
+}
+
+// Tiền tố mã đơn theo giờ Việt Nam: FLyymmdd-0001
+const buildOrderCode = (seq: number, now = new Date()): string => {
+  const vn = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  const date = `${vn.getUTCFullYear().toString().slice(2)}${pad(vn.getUTCMonth() + 1)}${pad(vn.getUTCDate())}`;
+  return `FL${date}-${String(seq).padStart(4, "0")}`;
+};
 
 export class OrderRepository implements IOrderRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
-  // Tạo đơn hàng — nhận thêm cartId để xóa giỏ hàng trong cùng transaction (atomic)
-  async createOrder(
-    data: {
-      userId: string;
-      totalPrice: number;
-      shippingAddress: string;
-      shippingPhone: string;
-      paymentMethod: string;
-      status?: OrderStatus;
-      items: {
-        productId: string;
-        quantity: number;
-        price: number;
-        subtotal: number;
-      }[];
-    },
-    cartId?: string, // Nếu truyền vào, giỏ hàng sẽ được xóa ngay trong cùng transaction
-  ): Promise<Order> {
+  // ─── Tạo đơn — toàn bộ trong một transaction ──────────────────────────────
+  async createOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
     return this.prisma.$transaction(async (tx) => {
-      // Tạo order với nested write items
-      const order = await tx.order.create({
+      const saleFallbackProductIds: string[] = [];
+      let totalPrice = 0;
+
+      // 1. Giữ suất flash sale có điều kiện; hết suất → tính giá gốc
+      const lines = [] as Array<CreateOrderLine & { finalPrice: number; keepCampaign: boolean }>;
+      for (const line of input.items) {
+        let finalPrice = line.unitPrice;
+        let keepCampaign = false;
+
+        if (line.campaignItemId) {
+          const campaignItem = await tx.saleCampaignItem.findUnique({
+            where: { id: line.campaignItemId },
+            select: { limitQuantity: true },
+          });
+          if (!campaignItem) {
+            finalPrice = line.originalPrice;
+          } else if (campaignItem.limitQuantity === null) {
+            await tx.saleCampaignItem.update({
+              where: { id: line.campaignItemId },
+              data: { soldQuantity: { increment: line.quantity } },
+            });
+            keepCampaign = true;
+          } else {
+            const claimed = await tx.saleCampaignItem.updateMany({
+              where: {
+                id: line.campaignItemId,
+                soldQuantity: { lte: campaignItem.limitQuantity - line.quantity },
+              },
+              data: { soldQuantity: { increment: line.quantity } },
+            });
+            if (claimed.count === 1) {
+              keepCampaign = true;
+            } else {
+              finalPrice = line.originalPrice;
+              saleFallbackProductIds.push(line.productId);
+            }
+          }
+        }
+
+        totalPrice += finalPrice * line.quantity;
+        lines.push({ ...line, finalPrice, keepCampaign });
+      }
+
+      // 2. Mã đơn từ sequence
+      const [{ nextval }] = await tx.$queryRaw<{ nextval: bigint }[]>`SELECT nextval('order_code_seq')`;
+      const orderCode = buildOrderCode(Number(nextval));
+
+      // 3. Tạo đơn + dòng hàng
+      const created = await tx.order.create({
         data: {
-          userId: data.userId,
-          totalPrice: data.totalPrice,
-          shippingAddress: data.shippingAddress,
-          shippingPhone: data.shippingPhone,
-          paymentMethod: data.paymentMethod,
-          ...(data.status ? { status: data.status } : {}),
+          orderCode,
+          userId: input.userId,
+          totalPrice,
+          status: input.status,
+          shippingAddress: input.shippingAddress,
+          shippingPhone: input.shippingPhone,
+          paymentMethod: input.paymentMethod,
+          name: input.name ?? null,
+          note: input.note ?? null,
+          idempotencyKey: input.idempotencyKey ?? null,
           items: {
-            create: data.items.map((item) => ({
-              productId: item.productId,
-              quantity: item.quantity,
-              price: item.price,
-              subtotal: item.subtotal,
+            create: lines.map((l) => ({
+              productId: l.productId,
+              quantity: l.quantity,
+              price: l.finalPrice,
+              subtotal: l.finalPrice * l.quantity,
+              productName: l.productName ?? null,
+              productThumbnail: l.productThumbnail ?? null,
+              productSku: l.productSku ?? null,
+              campaignItemId: l.keepCampaign ? l.campaignItemId ?? null : null,
             })),
           },
         },
-        include: {
-          items: true,
+        select: { id: true },
+      });
+
+      // 4. Lịch sử + giao dịch thanh toán khởi tạo
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: created.id,
+          fromStatus: null,
+          toStatus: input.status,
+          actorType: input.actor.type,
+          actorId: input.actor.id ?? null,
+          reason: "Tạo đơn hàng",
         },
       });
 
-      // Xóa giỏ hàng TRONG cùng transaction — nếu bước này lỗi, order cũng bị rollback
-      if (cartId) {
-        await tx.cartItem.deleteMany({ where: { cartId } });
+      await tx.payment.create({
+        data: {
+          orderId: created.id,
+          gateway: input.payment.gateway,
+          txnRef: input.payment.buildTxnRef(orderCode),
+          amount: totalPrice,
+          status: "PENDING",
+          expiresAt: input.payment.expiresAt ?? null,
+        },
+      });
+
+      // 5. Xoá đúng các dòng giỏ thuộc đơn (COD/chuyển khoản)
+      if (input.clearCartId) {
+        await tx.cartItem.deleteMany({
+          where: {
+            cartId: input.clearCartId,
+            productId: { in: lines.map((l) => l.productId) },
+          },
+        });
       }
 
-      return order;
+      const order = (await tx.order.findUnique({
+        where: { id: created.id },
+        include: ORDER_INCLUDE,
+      })) as OrderWithRelations;
+
+      return { order, saleFallbackProductIds };
     });
   }
 
-  // Lấy danh sách đơn hàng (admin) với phân trang và lọc
+  async findByIdempotencyKey(userId: string, key: string): Promise<OrderWithRelations | null> {
+    return this.prisma.order.findUnique({
+      where: { userId_idempotencyKey: { userId, idempotencyKey: key } },
+      include: ORDER_INCLUDE,
+    });
+  }
+
+  async findFirst(params: { where: Prisma.OrderWhereInput }): Promise<Order | null> {
+    return this.prisma.order.findFirst({ where: params.where });
+  }
+
+  // ─── Danh sách (admin) ────────────────────────────────────────────────────
   async findAll(query: OrderQuery): Promise<IPaginatedResult<Order>> {
     const page = Math.max(query.page ?? 1, 1);
     const limit = Math.min(query.limit ?? 10, 100);
     const skip = (page - 1) * limit;
 
     const where: Prisma.OrderWhereInput = {};
+    if (query.status) where.status = query.status;
+    if (query.paymentStatus) where.paymentStatus = query.paymentStatus;
+    if (query.paymentMethod) where.paymentMethod = query.paymentMethod;
 
-    // Lọc theo trạng thái
-    if (query.status) {
-      where.status = query.status;
-    }
-
-    // Lọc theo trạng thái thanh toán
-    if (query.paymentStatus) {
-      where.paymentStatus = query.paymentStatus;
-    }
-
-    // Lọc theo khoảng ngày
     if (query.dateFrom || query.dateTo) {
       where.createdAt = {};
-      if (query.dateFrom) {
-        where.createdAt.gte = new Date(query.dateFrom);
-      }
+      if (query.dateFrom) where.createdAt.gte = new Date(query.dateFrom);
       if (query.dateTo) {
-        // Tính đến hết ngày (23:59:59)
         const endDate = new Date(query.dateTo);
         endDate.setHours(23, 59, 59, 999);
         where.createdAt.lte = endDate;
       }
     }
 
-    // Tìm kiếm toàn văn bản (không phân biệt hoa thường và dấu)
     if (query.search) {
       const normalizedSearch = getSearchPattern(query.search);
-
-      // Sử dụng raw SQL để hỗ trợ search không phân biệt dấu
-      // Nếu PostgreSQL có extension unaccent, sẽ dùng; không thì fallback sang ILIKE
       where.OR = [
+        { orderCode: { contains: query.search, mode: "insensitive" } },
         { id: { contains: query.search, mode: "insensitive" } },
         { shippingPhone: { contains: query.search, mode: "insensitive" } },
-        {
-          user: {
-            fullName: {
-              contains: normalizedSearch,
-              mode: "insensitive",
-            },
-          },
-        },
+        { name: { contains: normalizedSearch, mode: "insensitive" } },
+        { user: { fullName: { contains: normalizedSearch, mode: "insensitive" } } },
+        { user: { email: { contains: query.search, mode: "insensitive" } } },
       ];
     }
 
-    // Xây dựng orderBy từ sort query
-    let orderBy: any = { createdAt: "desc" };
-    switch (query.sort) {
-      case "oldest":
-        orderBy = { createdAt: "asc" };
-        break;
-      case "price-asc":
-        orderBy = { price: "asc" };
-        break;
-      case "price-desc":
-        orderBy = { price: "desc" };
-        break;
-      default:
-        orderBy = { createdAt: "desc" };
-        break;
-    }
-
-    const [data, total, statusCounts] = await Promise.all([
-      this.prisma.order.findMany({
-        where,
-        skip,
-        take: limit,
-        include: {
-          user: { select: { fullName: true, email: true } },
-          _count: { select: { items: true } },
-        },
-        orderBy,
-      }),
-      this.prisma.order.count({ where }),
-      this.getStatusCounts(), // Đếm đơn hàng theo trạng thái
-    ]);
-
-    return {
-      data,
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
-      statusCounts,
-    };
-  }
-
-  // Chi tiết đơn hàng
-  async findById(id: string): Promise<any | null> {
-    return this.prisma.order.findUnique({
-      where: { id },
-      include: {
-        items: {
-          include: {
-            product: {
-              select: { name: true, thumbnailUrl: true, slug: true },
-            },
-          },
-        },
-        user: {
-          select: { fullName: true, email: true, phone: true },
-        },
-      },
-    });
-  }
-
-  // Lịch sử đơn hàng của khách hàng
-  async findByUserId(
-    userId: string,
-    query: OrderQuery,
-  ): Promise<IPaginatedResult<Order>> {
-    const page = Math.max(query.page ?? 1, 1);
-    const limit = Math.min(query.limit ?? 10, 100);
-    const skip = (page - 1) * limit;
-
-    const where: Prisma.OrderWhereInput = { userId };
-
-    // Lọc theo trạng thái
-    if (query.status) {
-      where.status = query.status;
-    }
-
-    // Xây dựng sort
-    let orderBy: any = { createdAt: "desc" };
+    let orderBy: Prisma.OrderOrderByWithRelationInput = { createdAt: "desc" };
     switch (query.sort) {
       case "oldest":
         orderBy = { createdAt: "asc" };
@@ -260,8 +351,57 @@ export class OrderRepository implements IOrderRepository {
       case "price-desc":
         orderBy = { totalPrice: "desc" };
         break;
-      default:
-        orderBy = { createdAt: "desc" };
+    }
+
+    const [data, total, statusCounts, refundPendingCount] = await Promise.all([
+      this.prisma.order.findMany({
+        where,
+        skip,
+        take: limit,
+        include: {
+          user: { select: { id: true, fullName: true, email: true } },
+          _count: { select: { items: true } },
+        },
+        orderBy,
+      }),
+      this.prisma.order.count({ where }),
+      this.getStatusCounts(),
+      this.prisma.order.count({ where: { paymentStatus: PaymentStatus.REFUND_PENDING } }),
+    ]);
+
+    return {
+      data,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+      statusCounts: { ...statusCounts, refund_pending: refundPendingCount },
+    };
+  }
+
+  async findById(id: string): Promise<OrderWithRelations | null> {
+    return this.prisma.order.findUnique({ where: { id }, include: ORDER_INCLUDE });
+  }
+
+  // ─── Lịch sử đơn của khách ────────────────────────────────────────────────
+  async findByUserId(userId: string, query: OrderQuery): Promise<IPaginatedResult<Order>> {
+    const page = Math.max(query.page ?? 1, 1);
+    const limit = Math.min(query.limit ?? 10, 100);
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.OrderWhereInput = { userId };
+    if (query.status) where.status = query.status;
+
+    let orderBy: Prisma.OrderOrderByWithRelationInput = { createdAt: "desc" };
+    switch (query.sort) {
+      case "oldest":
+        orderBy = { createdAt: "asc" };
+        break;
+      case "price-asc":
+        orderBy = { totalPrice: "asc" };
+        break;
+      case "price-desc":
+        orderBy = { totalPrice: "desc" };
         break;
     }
 
@@ -272,63 +412,178 @@ export class OrderRepository implements IOrderRepository {
         take: limit,
         orderBy,
         include: {
-          _count: { select: { items: true } },
+          items: {
+            include: { product: { select: { name: true, thumbnailUrl: true, slug: true } } },
+          },
         },
       }),
       this.prisma.order.count({ where }),
-      this.getStatusCounts(), // Lấy đếm đơn hàng theo từng trạng thái
+      this.getStatusCounts({ userId }),
     ]);
 
-    return {
-      data,
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
-      statusCounts,
-    };
+    return { data, total, page, limit, totalPages: Math.ceil(total / limit), statusCounts };
   }
 
-  // Cập nhật trạng thái
-  async updateStatus(id: string, status: OrderStatus): Promise<Order | null> {
-    try {
-      return await this.prisma.order.update({
-        where: { id },
-        data: { status },
-      });
-    } catch (error: any) {
-      if (error.code === "P2025") return null;
-      throw error;
-    }
-  }
-
-  // Cập nhật trạng thái thanh toán (VNPay IPN callback)
-  async updatePaymentStatus(id: string, paymentStatus: PaymentStatus): Promise<Order | null> {
-    try {
-      return await this.prisma.order.update({
-        where: { id },
-        data: { paymentStatus },
-      });
-    } catch (error: any) {
-      if (error.code === "P2025") return null;
-      throw error;
-    }
-  }
-
-  // Cập nhật trạng thái đã đánh giá của OrderItem
-  async updateOrderItemReviewStatus(
+  // ─── Chuyển trạng thái nguyên tử + ghi lịch sử ────────────────────────────
+  async transition(
     orderId: string,
-    productId: string,
-    isReview: boolean,
-  ): Promise<any | null> {
+    from: OrderStatus[],
+    to: OrderStatus,
+    actor: TransitionActor,
+    reason?: string | null,
+    extra: Prisma.OrderUpdateManyMutationInput = {},
+  ): Promise<OrderWithRelations> {
+    return this.prisma.$transaction(async (tx) => {
+      const before = await tx.order.findUnique({ where: { id: orderId }, select: { status: true } });
+      if (!before) throw new TransitionConflictError("Không tìm thấy đơn hàng");
+
+      const result = await tx.order.updateMany({
+        where: { id: orderId, status: { in: from } },
+        data: {
+          status: to,
+          ...(to === OrderStatus.CANCELLED ? { cancelledAt: new Date(), cancelReason: reason ?? null } : {}),
+          ...extra,
+        },
+      });
+      if (result.count !== 1) throw new TransitionConflictError();
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId,
+          fromStatus: before.status,
+          toStatus: to,
+          actorType: actor.type,
+          actorId: actor.id ?? null,
+          reason: reason ?? null,
+        },
+      });
+
+      return (await tx.order.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE })) as OrderWithRelations;
+    });
+  }
+
+  async updatePaymentStatus(
+    id: string,
+    paymentStatus: PaymentStatus,
+    extra: Prisma.OrderUpdateInput = {},
+  ): Promise<Order | null> {
+    try {
+      return await this.prisma.order.update({ where: { id }, data: { paymentStatus, ...extra } });
+    } catch (error: any) {
+      if (error.code === "P2025") return null;
+      throw error;
+    }
+  }
+
+  async releaseSaleQuota(orderId: string): Promise<void> {
+    const items = await this.prisma.orderItem.findMany({
+      where: { orderId, campaignItemId: { not: null } },
+      select: { id: true, campaignItemId: true, quantity: true },
+    });
+    if (items.length === 0) return;
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const item of items) {
+        await tx.saleCampaignItem.updateMany({
+          where: { id: item.campaignItemId!, soldQuantity: { gte: item.quantity } },
+          data: { soldQuantity: { decrement: item.quantity } },
+        });
+        // Không hoàn hai lần
+        await tx.orderItem.update({ where: { id: item.id }, data: { campaignItemId: null } });
+      }
+    });
+  }
+
+  // ─── Payments ─────────────────────────────────────────────────────────────
+  async createPayment(data: {
+    orderId: string;
+    gateway: string;
+    txnRef: string;
+    amount: number;
+    expiresAt?: Date | null;
+  }): Promise<Payment> {
+    return this.prisma.payment.create({
+      data: {
+        orderId: data.orderId,
+        gateway: data.gateway,
+        txnRef: data.txnRef,
+        amount: data.amount,
+        status: "PENDING",
+        expiresAt: data.expiresAt ?? null,
+      },
+    });
+  }
+
+  async findPaymentByTxnRef(txnRef: string) {
+    return this.prisma.payment.findUnique({
+      where: { txnRef },
+      include: { order: { include: ORDER_INCLUDE } },
+    });
+  }
+
+  async findLatestPayment(orderId: string): Promise<Payment | null> {
+    return this.prisma.payment.findFirst({ where: { orderId }, orderBy: { createdAt: "desc" } });
+  }
+
+  async markPaymentSuccess(
+    paymentId: string,
+    data: { gatewayTxnNo?: string | null; rawPayload?: unknown },
+  ): Promise<boolean> {
+    const result = await this.prisma.payment.updateMany({
+      where: { id: paymentId, status: { in: ["PENDING", "FAILED", "EXPIRED"] } },
+      data: {
+        status: "SUCCESS",
+        paidAt: new Date(),
+        gatewayTxnNo: data.gatewayTxnNo ?? undefined,
+        rawPayload: data.rawPayload === undefined ? undefined : (data.rawPayload as Prisma.InputJsonValue),
+      },
+    });
+    return result.count === 1;
+  }
+
+  async updatePayment(paymentId: string, data: Prisma.PaymentUpdateInput): Promise<Payment> {
+    return this.prisma.payment.update({ where: { id: paymentId }, data });
+  }
+
+  async expirePendingPayments(orderId: string): Promise<void> {
+    await this.prisma.payment.updateMany({
+      where: { orderId, status: "PENDING" },
+      data: { status: "EXPIRED" },
+    });
+  }
+
+  async findExpiredPendingPaymentOrders(before: Date, limit = 50): Promise<Order[]> {
+    return this.prisma.order.findMany({
+      where: { status: OrderStatus.PENDING_PAYMENT, createdAt: { lt: before } },
+      orderBy: { createdAt: "asc" },
+      take: limit,
+    });
+  }
+
+  async addHistory(entry: {
+    orderId: string;
+    fromStatus: string | null;
+    toStatus: string;
+    actor: TransitionActor;
+    reason?: string | null;
+  }): Promise<OrderStatusHistory> {
+    return this.prisma.orderStatusHistory.create({
+      data: {
+        orderId: entry.orderId,
+        fromStatus: entry.fromStatus,
+        toStatus: entry.toStatus,
+        actorType: entry.actor.type,
+        actorId: entry.actor.id ?? null,
+        reason: entry.reason ?? null,
+      },
+    });
+  }
+
+  // ─── Đánh giá ─────────────────────────────────────────────────────────────
+  async updateOrderItemReviewStatus(orderId: string, productId: string, isReview: boolean) {
     try {
       return await this.prisma.orderItem.update({
-        where: {
-          orderId_productId: {
-            orderId,
-            productId,
-          },
-        },
+        where: { orderId_productId: { orderId, productId } },
         data: { isReview },
       });
     } catch (error: any) {
@@ -337,56 +592,27 @@ export class OrderRepository implements IOrderRepository {
     }
   }
 
-  // Tìm OrderItem bằng orderId + productId
-  async findOrderItemByOrderAndProduct(
-    orderId: string,
-    productId: string,
-  ): Promise<any | null> {
+  async findOrderItemByOrderAndProduct(orderId: string, productId: string) {
     try {
       return await this.prisma.orderItem.findUnique({
-        where: {
-          orderId_productId: {
-            orderId,
-            productId,
-          },
-        },
+        where: { orderId_productId: { orderId, productId } },
       });
-    } catch (error: any) {
+    } catch {
       return null;
     }
   }
 
-  // Đếm đơn hàng theo trạng thái
-  private async getStatusCounts(): Promise<Record<string, number>> {
-    const results = await this.prisma.order.groupBy({
-      by: ["status"],
-      _count: true,
-    });
-
-    // Prisma trả về status UPPERCASE ("PENDING"...) — chuẩn hoá lowercase
-    // để khớp hợp đồng API hiện có (FE đọc counts.pending, counts.processing, ...)
+  private async getStatusCounts(where?: Prisma.OrderWhereInput): Promise<Record<string, number>> {
+    const results = await this.prisma.order.groupBy({ by: ["status"], where, _count: true });
     const statusCounts: Record<string, number> = {};
     results.forEach((result) => {
       statusCounts[result.status.toLowerCase()] = result._count;
     });
-
     return statusCounts;
   }
 
-  // Danh sách khách hàng
-  async findAllCustomers(
-    query: any,
-  ): Promise<
-    IPaginatedResult<any> & {
-      newCustomersThisMonth: number;
-      totalVIP: number;
-      totalGold: number;
-      totalSilver: number;
-      totalBronze: number;
-      activeCustomers: number;
-      totalElements: number;
-    }
-  > {
+  // ─── Khách hàng (admin) — viết lại ở GĐ4 bằng SQL tổng hợp ─────────────────
+  async findAllCustomers(query: any) {
     const page = Math.max(query.page ?? 1, 1);
     const limit = Math.min(query.limit ?? 10, 100);
 
@@ -396,7 +622,6 @@ export class OrderRepository implements IOrderRepository {
       role: "CUSTOMER",
     };
 
-    // Search by name or email (không phân biệt hoa thường và dấu)
     if (query.search) {
       const normalizedSearch = getSearchPattern(query.search);
       where.OR = [
@@ -405,7 +630,6 @@ export class OrderRepository implements IOrderRepository {
       ];
     }
 
-    // Get all customers (calculate stats before pagination)
     const users = await this.prisma.user.findMany({
       where,
       select: {
@@ -421,23 +645,17 @@ export class OrderRepository implements IOrderRepository {
       },
     });
 
-    // Tính ngày đầu và cuối tháng hiện tại
     const now = new Date();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(
-      now.getFullYear(),
-      now.getMonth() + 1,
-      0,
-      23,
-      59,
-      59,
-      999,
-    );
+    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
 
-    // Tối ưu: lấy stats bằng 1 query aggregate thay vì N query song song
     const orderStats = await this.prisma.order.groupBy({
       by: ["userId"],
-      where: { status: OrderStatus.COMPLETED, userId: { in: users.map((u) => u.id) } },
+      where: {
+        status: OrderStatus.COMPLETED,
+        paymentStatus: { not: PaymentStatus.REFUNDED },
+        userId: { in: users.map((u) => u.id) },
+      },
       _sum: { totalPrice: true },
       _max: { createdAt: true },
       _min: { createdAt: true },
@@ -455,30 +673,19 @@ export class OrderRepository implements IOrderRepository {
     );
 
     let customerStats = users
-      .map((user) => {
-        const stats = statsMap.get(user.id) ?? {
-          totalSpent: 0,
-          lastOrderDate: null,
-          firstOrderDate: null,
-        };
-
-        return {
-          ...user,
-          ...stats,
-        };
-      })
+      .map((user) => ({
+        ...user,
+        ...(statsMap.get(user.id) ?? { totalSpent: 0, lastOrderDate: null, firstOrderDate: null }),
+      }))
       .filter((u) => u.totalSpent > 0);
 
-    // Tính toán thống kê toàn cục trước khi áp dụng bộ lọc tier
     const totalVIP = customerStats.filter((c) => c.totalSpent >= 20000000).length;
     const totalGold = customerStats.filter((c) => c.totalSpent >= 10000000 && c.totalSpent < 20000000).length;
     const totalSilver = customerStats.filter((c) => c.totalSpent >= 5000000 && c.totalSpent < 10000000).length;
     const totalBronze = customerStats.filter((c) => c.totalSpent < 5000000).length;
-
     const activeCustomers = customerStats.filter((c) => c.isActive).length;
     const totalElements = customerStats.length;
 
-    // Áp dụng bộ lọc hạng thẻ (tier) nếu có
     if (query.tier && query.tier !== "Tất cả") {
       customerStats = customerStats.filter((c) => {
         let tier = "Đồng";
@@ -489,71 +696,46 @@ export class OrderRepository implements IOrderRepository {
       });
     }
 
-    // Sắp xếp theo tham số query
-    let sorted = customerStats;
+    const byDate = (a: Date | null, b: Date | null, dir: 1 | -1) => {
+      if (!a && !b) return 0;
+      if (!a) return 1;
+      if (!b) return -1;
+      return (new Date(a).getTime() - new Date(b).getTime()) * dir;
+    };
+
+    const sorted = [...customerStats];
     switch (query.sort) {
       case "oldest":
-        sorted = customerStats.sort(
-          (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
-        );
+        sorted.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
         break;
       case "name-asc":
-        sorted = customerStats.sort((a, b) =>
-          a.fullName.localeCompare(b.fullName),
-        );
+        sorted.sort((a, b) => a.fullName.localeCompare(b.fullName));
         break;
       case "name-desc":
-        sorted = customerStats.sort((a, b) =>
-          b.fullName.localeCompare(a.fullName),
-        );
+        sorted.sort((a, b) => b.fullName.localeCompare(a.fullName));
         break;
       case "spent-asc":
-        sorted = customerStats.sort((a, b) => a.totalSpent - b.totalSpent);
+        sorted.sort((a, b) => a.totalSpent - b.totalSpent);
         break;
       case "spent-desc":
-        sorted = customerStats.sort((a, b) => b.totalSpent - a.totalSpent);
+        sorted.sort((a, b) => b.totalSpent - a.totalSpent);
         break;
       case "lastorder-asc":
-        sorted = customerStats.sort((a, b) => {
-          if (!a.lastOrderDate && !b.lastOrderDate) return 0;
-          if (!a.lastOrderDate) return 1;
-          if (!b.lastOrderDate) return -1;
-          return (
-            new Date(a.lastOrderDate).getTime() -
-            new Date(b.lastOrderDate).getTime()
-          );
-        });
+        sorted.sort((a, b) => byDate(a.lastOrderDate, b.lastOrderDate, 1));
         break;
       case "lastorder-desc":
-        sorted = customerStats.sort((a, b) => {
-          if (!a.lastOrderDate && !b.lastOrderDate) return 0;
-          if (!a.lastOrderDate) return 1;
-          if (!b.lastOrderDate) return -1;
-          return (
-            new Date(b.lastOrderDate).getTime() -
-            new Date(a.lastOrderDate).getTime()
-          );
-        });
+        sorted.sort((a, b) => byDate(a.lastOrderDate, b.lastOrderDate, -1));
         break;
       default:
-        sorted = customerStats.sort(
-          (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
-        );
-        break;
+        sorted.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     }
 
-    // Apply pagination
     const start = (page - 1) * limit;
     const paginatedData = sorted.slice(start, start + limit);
 
-    // Đếm số khách hàng mới trong tháng hiện tại
-    const newCustomersThisMonth = customerStats.filter((c) => {
-      return (
-        c.firstOrderDate &&
-        c.firstOrderDate >= monthStart &&
-        c.firstOrderDate <= monthEnd
-      );
-    }).length;
+    const newCustomersThisMonth = customerStats.filter(
+      (c) => c.firstOrderDate && c.firstOrderDate >= monthStart && c.firstOrderDate <= monthEnd,
+    ).length;
 
     return {
       data: paginatedData,
@@ -571,42 +753,21 @@ export class OrderRepository implements IOrderRepository {
     };
   }
 
-  async findFirst(params: { where: Prisma.OrderWhereInput }): Promise<Order | null> {
-    return this.prisma.order.findFirst({
-      where: params.where,
-    });
-  }
-
   // ─── Dashboard Stats ──────────────────────────────────────────────────────
-
   async getDashboardStats(): Promise<DashboardStats> {
     const now = new Date();
-
-    // Khoảng tháng hiện tại
     const curStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const curEnd = new Date(
-      now.getFullYear(),
-      now.getMonth() + 1,
-      0,
-      23,
-      59,
-      59,
-      999,
-    );
-
-    // Khoảng tháng trước
+    const curEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
     const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prevEnd = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      0,
-      23,
-      59,
-      59,
-      999,
-    );
+    const prevEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
 
-    // ── Chạy tất cả queries song song để tối ưu latency ──
+    // Doanh thu = đơn hoàn tất và chưa hoàn tiền
+    const revenueWhere = (gte: Date, lte: Date): Prisma.OrderWhereInput => ({
+      status: OrderStatus.COMPLETED,
+      paymentStatus: { not: PaymentStatus.REFUNDED },
+      createdAt: { gte, lte },
+    });
+
     const [
       curRevenueAgg,
       prevRevenueAgg,
@@ -619,112 +780,46 @@ export class OrderRepository implements IOrderRepository {
       dailyOrders,
       topItems,
     ] = await Promise.all([
-      // 1. Doanh thu tháng hiện tại (chỉ completed)
-      this.prisma.order.aggregate({
-        where: {
-          status: OrderStatus.COMPLETED,
-          createdAt: { gte: curStart, lte: curEnd },
-        },
-        _sum: { totalPrice: true },
-      }),
-
-      // 2. Doanh thu tháng trước (chỉ completed)
-      this.prisma.order.aggregate({
-        where: {
-          status: OrderStatus.COMPLETED,
-          createdAt: { gte: prevStart, lte: prevEnd },
-        },
-        _sum: { totalPrice: true },
-      }),
-
-      // 3. Tổng đơn hàng tháng hiện tại (mọi trạng thái)
-      this.prisma.order.count({
-        where: { createdAt: { gte: curStart, lte: curEnd } },
-      }),
-
-      // 4. Tổng đơn hàng tháng trước
-      this.prisma.order.count({
-        where: { createdAt: { gte: prevStart, lte: prevEnd } },
-      }),
-
-      // 5. Đơn chờ xử lý tháng hiện tại
-      this.prisma.order.count({
-        where: { status: OrderStatus.PENDING, createdAt: { gte: curStart, lte: curEnd } },
-      }),
-
-      // 6. Đơn chờ xử lý tháng trước
-      this.prisma.order.count({
-        where: {
-          status: OrderStatus.PENDING,
-          createdAt: { gte: prevStart, lte: prevEnd },
-        },
-      }),
-
-      // 7. Khách hàng mới tháng hiện tại (user có order đầu tiên trong tháng)
-      this.prisma.order.groupBy({
-        by: ["userId"],
-        where: { createdAt: { gte: curStart, lte: curEnd } },
-        _min: { createdAt: true },
-      }),
-
-      // 8. Khách hàng mới tháng trước
-      this.prisma.order.groupBy({
-        by: ["userId"],
-        where: { createdAt: { gte: prevStart, lte: prevEnd } },
-        _min: { createdAt: true },
-      }),
-
-      // 9. Doanh thu theo ngày trong tháng hiện tại (raw query hiệu quả hơn)
+      this.prisma.order.aggregate({ where: revenueWhere(curStart, curEnd), _sum: { totalPrice: true } }),
+      this.prisma.order.aggregate({ where: revenueWhere(prevStart, prevEnd), _sum: { totalPrice: true } }),
+      this.prisma.order.count({ where: { createdAt: { gte: curStart, lte: curEnd } } }),
+      this.prisma.order.count({ where: { createdAt: { gte: prevStart, lte: prevEnd } } }),
+      this.prisma.order.count({ where: { status: OrderStatus.PENDING, createdAt: { gte: curStart, lte: curEnd } } }),
+      this.prisma.order.count({ where: { status: OrderStatus.PENDING, createdAt: { gte: prevStart, lte: prevEnd } } }),
+      this.prisma.order.groupBy({ by: ["userId"], where: { createdAt: { gte: curStart, lte: curEnd } }, _min: { createdAt: true } }),
+      this.prisma.order.groupBy({ by: ["userId"], where: { createdAt: { gte: prevStart, lte: prevEnd } }, _min: { createdAt: true } }),
       this.prisma.$queryRaw<{ day: string; revenue: number; orders: number }[]>`
         SELECT
           TO_CHAR(created_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS day,
-          COALESCE(SUM(total_price), 0)::float                               AS revenue,
-          COUNT(*)::int                                                       AS orders
+          COALESCE(SUM(total_price), 0)::float AS revenue,
+          COUNT(*)::int AS orders
         FROM orders
-        WHERE
-          created_at >= ${curStart}
-          AND created_at <= ${curEnd}
-          AND status = 'completed'
+        WHERE created_at >= ${curStart} AND created_at <= ${curEnd}
+          AND status = 'completed' AND payment_status <> 'refunded'
         GROUP BY day
         ORDER BY day ASC
       `,
-
-      // 10. Top sản phẩm + danh mục — 1 query duy nhất
       this.prisma.orderItem.groupBy({
         by: ["productId"],
-        where: {
-          order: {
-            status: OrderStatus.COMPLETED,
-            createdAt: { gte: curStart, lte: curEnd },
-          },
-        },
+        where: { order: { status: OrderStatus.COMPLETED, createdAt: { gte: curStart, lte: curEnd } } },
         _sum: { quantity: true, subtotal: true },
         orderBy: { _sum: { quantity: "desc" } },
         take: 10,
       }),
     ]);
 
-    // ── Lấy thông tin product & category cho top items ──
     const productIds = topItems.map((i) => i.productId);
-
     const products = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
       select: {
         id: true,
         name: true,
         thumbnailUrl: true,
-        categories: {
-          select: {
-            category: { select: { name: true } },
-          },
-          take: 1,
-        },
+        categories: { select: { category: { select: { name: true } } }, take: 1 },
       },
     });
-
     const productMap = new Map(products.map((p) => [p.id, p]));
 
-    // ── Top products ──
     const topProducts = topItems.map((item) => {
       const product = productMap.get(item.productId);
       return {
@@ -736,64 +831,42 @@ export class OrderRepository implements IOrderRepository {
       };
     });
 
-    // ── Category distribution ──
     const categoryMap = new Map<string, { name: string; quantity: number }>();
     let totalQty = 0;
-
     topItems.forEach((item) => {
       const product = productMap.get(item.productId);
       const catName = product?.categories?.[0]?.category?.name ?? "Khác";
       const qty = item._sum?.quantity ?? 0;
       totalQty += qty;
-
       const existing = categoryMap.get(catName);
-      if (existing) {
-        existing.quantity += qty;
-      } else {
-        categoryMap.set(catName, { name: catName, quantity: qty });
-      }
+      if (existing) existing.quantity += qty;
+      else categoryMap.set(catName, { name: catName, quantity: qty });
     });
 
     const categoryDistribution = Array.from(categoryMap.values())
       .sort((a, b) => b.quantity - a.quantity)
-      .map((cat) => ({
-        ...cat,
-        percentage:
-          totalQty > 0 ? Math.round((cat.quantity / totalQty) * 100) : 0,
-      }));
+      .map((cat) => ({ ...cat, percentage: totalQty > 0 ? Math.round((cat.quantity / totalQty) * 100) : 0 }));
 
-    // ── Revenue by day — điền đầy đủ các ngày trong tháng ──
     const daysInMonth = curEnd.getDate();
-    const revenueMap = new Map(
-      dailyOrders.map((d) => [d.day, { revenue: d.revenue, orders: d.orders }]),
-    );
-
+    const revenueMap = new Map(dailyOrders.map((d) => [d.day, { revenue: d.revenue, orders: d.orders }]));
     const revenueByDay = Array.from({ length: daysInMonth }, (_, i) => {
       const date = new Date(curStart.getFullYear(), curStart.getMonth(), i + 1);
       const key = date.toISOString().slice(0, 10);
       const data = revenueMap.get(key);
-      return {
-        date: key,
-        revenue: data?.revenue ?? 0,
-        orders: data?.orders ?? 0,
-      };
+      return { date: key, revenue: data?.revenue ?? 0, orders: data?.orders ?? 0 };
     });
-
-    // ── Tính khách hàng mới (user đặt hàng lần đầu trong tháng đó) ──
-    const newCurCustomers = curNewCustomers.length;
-    const newPrevCustomers = prevNewCustomers.length;
 
     return {
       currentMonth: {
         totalRevenue: Number(curRevenueAgg._sum.totalPrice ?? 0),
         totalOrders: curOrderCount,
-        newCustomers: newCurCustomers,
+        newCustomers: curNewCustomers.length,
         pendingOrders: curPendingCount,
       },
       prevMonth: {
         totalRevenue: Number(prevRevenueAgg._sum.totalPrice ?? 0),
         totalOrders: prevOrderCount,
-        newCustomers: newPrevCustomers,
+        newCustomers: prevNewCustomers.length,
         pendingOrders: prevPendingCount,
       },
       revenueByDay,

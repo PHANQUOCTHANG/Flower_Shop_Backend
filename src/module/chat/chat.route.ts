@@ -35,14 +35,14 @@ router.post("/upload", uploadChatMedia, chatController.uploadChatMedia);
 // Lấy danh sách inbox (không bao gồm AI chat — đã filter ở repository)
 router.get(
   "/admin/list",
-  requireRole("ADMIN"),
+  requireRole("ADMIN", "STAFF"),
   chatController.getAdminChatList,
 );
 
 // Phản hồi tin nhắn (hỗ trợ kèm file)
 router.post(
   "/:id/messages",
-  requireRole("ADMIN"),
+  requireRole("ADMIN", "STAFF"),
   validationMiddleware(ChatIdParamSchema, "params"),
   validationMiddleware(SendMessageSchema),
   chatController.adminSendMessage,
@@ -51,7 +51,7 @@ router.post(
 // Đánh dấu đã đọc
 router.patch(
   "/:id/read",
-  requireRole("ADMIN"),
+  requireRole("ADMIN", "STAFF"),
   validationMiddleware(ChatIdParamSchema, "params"),
   chatController.markAsRead,
 );

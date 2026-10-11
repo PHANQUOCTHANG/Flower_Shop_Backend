@@ -59,3 +59,7 @@ dump.rdb
 
 # Báo cáo audit ảnh sản phẩm (chứa dữ liệu sản phẩm, không cần commit)
 scripts/output/
+
+# working files of completion-plan tooling
+scripts/edits/
+scripts/_edit.py

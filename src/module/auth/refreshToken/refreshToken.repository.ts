@@ -1,24 +1,23 @@
 import { PrismaClient, RefreshToken } from "@prisma/client";
 
 export interface IRefreshTokenRepository {
-  createOrUpdate(data: any): Promise<RefreshToken>;
+  create(data: { userId: string; token: string; expiresAt: Date }): Promise<RefreshToken>;
   findValid(token: string): Promise<RefreshToken | null>;
   revoke(token: string): Promise<void>;
   revokeAllByUser(userId: string): Promise<void>;
   findByUserId(userId: string): Promise<RefreshToken[]>;
+  deleteExpired(): Promise<number>;
 }
+
+// Số phiên tối đa mỗi người dùng — vượt quá thì thu hồi phiên cũ nhất
+const MAX_SESSIONS_PER_USER = 5;
 
 export class RefreshTokenRepository implements IRefreshTokenRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
-  // Tạo mới hoặc cập nhật lại Token cho User
-  async createOrUpdate(data: any): Promise<RefreshToken> {
-    // Xóa token cũ rồi tạo token mới (tối ưu hơn upsert vì userId không unique)
-    await this.prisma.refreshToken.deleteMany({
-      where: { userId: data.userId },
-    });
-
-    return this.prisma.refreshToken.create({
+  // Tạo token mới cho một phiên; KHÔNG xoá phiên của thiết bị khác
+  async create(data: { userId: string; token: string; expiresAt: Date }): Promise<RefreshToken> {
+    const created = await this.prisma.refreshToken.create({
       data: {
         userId: data.userId,
         token: data.token,
@@ -26,23 +25,36 @@ export class RefreshTokenRepository implements IRefreshTokenRepository {
         revoked: false,
       },
     });
+
+    // Giới hạn số phiên còn hiệu lực
+    const active = await this.prisma.refreshToken.findMany({
+      where: { userId: data.userId, revoked: false, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true },
+    });
+    if (active.length > MAX_SESSIONS_PER_USER) {
+      const toRevoke = active.slice(MAX_SESSIONS_PER_USER).map((t) => t.id);
+      await this.prisma.refreshToken.updateMany({
+        where: { id: { in: toRevoke } },
+        data: { revoked: true },
+      });
+    }
+
+    return created;
   }
 
-  // Tìm kiếm token chưa bị thu hồi và còn hạn dùng
+  // Token chưa bị thu hồi và còn hạn
   async findValid(token: string): Promise<RefreshToken | null> {
     return this.prisma.refreshToken.findFirst({
       where: {
         token,
         revoked: false,
-        expiresAt: {
-          gt: new Date(), // Phải lớn hơn thời gian hiện tại
-        },
+        expiresAt: { gt: new Date() },
       },
-      include: { user: true }, // Join lấy luôn thông tin user
     });
   }
 
-  // Thu hồi một token cụ thể (đăng xuất)
+  // Thu hồi một token cụ thể (đăng xuất / xoay vòng)
   async revoke(token: string): Promise<void> {
     await this.prisma.refreshToken.updateMany({
       where: { token },
@@ -50,18 +62,26 @@ export class RefreshTokenRepository implements IRefreshTokenRepository {
     });
   }
 
-  // Thu hồi toàn bộ phiên đăng nhập của user (đổi mật khẩu/bảo mật)
+  // Thu hồi toàn bộ phiên của user (đổi mật khẩu, bị khoá, đổi quyền)
   async revokeAllByUser(userId: string): Promise<void> {
     await this.prisma.refreshToken.updateMany({
-      where: { userId },
+      where: { userId, revoked: false },
       data: { revoked: true },
     });
   }
 
-  // Tìm tất cả token của user (để xóa cache chính xác)
   async findByUserId(userId: string): Promise<RefreshToken[]> {
-    return this.prisma.refreshToken.findMany({
-      where: { userId },
+    return this.prisma.refreshToken.findMany({ where: { userId } });
+  }
+
+  // Dọn token hết hạn / đã thu hồi quá 7 ngày
+  async deleteExpired(): Promise<number> {
+    const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+    const result = await this.prisma.refreshToken.deleteMany({
+      where: {
+        OR: [{ expiresAt: { lt: new Date() } }, { revoked: true, updatedAt: { lt: weekAgo } }],
+      },
     });
+    return result.count;
   }
 }

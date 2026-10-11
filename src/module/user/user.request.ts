@@ -1,53 +1,42 @@
 import { z } from "zod";
 import { UserRole, AuthProvider } from "@prisma/client";
+import { PASSWORD_SCHEMA, PHONE_SCHEMA } from "@/utils/validation";
 
-// Schema base dùng chung cho tất cả users
-const userBase = z.object({
+// Các trường cơ bản — KHÔNG có .default() để schema update không tự chèn giá trị
+// mặc định vào những trường client không gửi (lỗi 0.18: sửa tên admin → bị hạ quyền).
+const userFields = {
   fullName: z
     .string()
     .trim()
     .min(2, "Họ tên tối thiểu 2 ký tự")
     .max(150, "Họ tên tối đa 150 ký tự"),
-
   email: z
     .string()
     .trim()
-    .nonempty("Email là bắt buộc")
+    .toLowerCase()
     .email("Email không đúng định dạng")
     .max(150, "Email tối đa 150 ký tự"),
+  phone: PHONE_SCHEMA.nullable(),
+  password: PASSWORD_SCHEMA,
+  role: z.nativeEnum(UserRole),
+  provider: z.nativeEnum(AuthProvider),
+  providerId: z.string().max(255).nullable(),
+  avatar: z.string().url("Avatar phải là URL hợp lệ").nullable(),
+};
 
-  phone: z
-    .string()
-    .regex(/^[0-9+]+$/, "Số điện thoại chỉ chứa số hoặc +")
-    .min(10, "SĐT tối thiểu 10 ký tự")
-    .max(20, "SĐT tối đa 20 ký tự")
-    .nullable()
-    .optional(),
-
-  password: z
-    .string()
-    .min(6, "Mật khẩu tối thiểu 6 ký tự")
-    .max(255, "Mật khẩu tối đa 255 ký tự")
-    .optional(),
-
-  role: z.nativeEnum(UserRole).default(UserRole.CUSTOMER), // Mặc định CUSTOMER
-
-  provider: z.nativeEnum(AuthProvider).default(AuthProvider.LOCAL), // Mặc định LOCAL
-
-  providerId: z.string().max(255).nullable().optional(),
-
-  avatar: z.string().url("Avatar phải là URL hợp lệ").nullable().optional(),
-
-  isActive: z.boolean().default(true),
-
-  emailVerified: z.boolean().default(false),
-});
-
-// Validation tạo user mới
-export const CreateUserSchema = userBase
-  .omit({ isActive: true, emailVerified: true })
+// Admin tạo người dùng/nhân viên
+export const CreateUserSchema = z
+  .object({
+    fullName: userFields.fullName,
+    email: userFields.email,
+    phone: userFields.phone.optional(),
+    password: userFields.password.optional(),
+    role: userFields.role.default(UserRole.CUSTOMER),
+    provider: userFields.provider.default(AuthProvider.LOCAL),
+    providerId: userFields.providerId.optional(),
+    avatar: userFields.avatar.optional(),
+  })
   .superRefine((data, ctx) => {
-    // Bắt buộc mật khẩu nếu đăng ký LOCAL
     if (data.provider === AuthProvider.LOCAL && !data.password) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -57,23 +46,34 @@ export const CreateUserSchema = userBase
     }
   });
 
-// Validation cập nhật user (Admin)
-export const UpdateUserSchema = userBase
-  .pick({
-    fullName: true,
-    phone: true,
-    role: true,
-    isActive: true,
-    emailVerified: true,
-    avatar: true,
-    password: true,
+// Admin cập nhật người dùng — chỉ các trường gửi lên mới được đổi
+export const UpdateUserSchema = z
+  .object({
+    fullName: userFields.fullName,
+    phone: userFields.phone,
+    role: userFields.role,
+    avatar: userFields.avatar,
+    password: userFields.password,
+    // Khoá / mở khoá tài khoản
+    blocked: z.boolean(),
+    blockedReason: z.string().trim().max(500).nullable(),
   })
-  .partial(); // Cho phép cập nhật từng phần
+  .partial()
+  .strict();
 
-// Validation ID parameter (UUID)
+// Người dùng tự cập nhật hồ sơ
+export const UpdateProfileSchema = z
+  .object({
+    fullName: userFields.fullName,
+    phone: userFields.phone,
+  })
+  .partial()
+  .strict();
+
 export const IdParamSchema = z.object({
   id: z.string().uuid("ID phải là UUID hợp lệ"),
 });
 
 export type CreateUserRequestDto = z.infer<typeof CreateUserSchema>;
 export type UpdateUserRequestDto = z.infer<typeof UpdateUserSchema>;
+export type UpdateProfileRequestDto = z.infer<typeof UpdateProfileSchema>;

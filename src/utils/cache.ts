@@ -37,12 +37,15 @@ export const getCache = async <T>(key: string): Promise<T | null> => {
 export const setCache = async (
   key: string,
   value: any,
-  ttl = 300
+  ttl = 300,
+  options: { jitter?: boolean } = {},
 ) => {
   try {
     // Chống Cache Avalanche: rải ngẫu nhiên ±10% quanh TTL để các key không
-    // cùng hết hạn một lượt (vd. sau khi cache nguội đồng loạt lúc deploy).
-    const jitter = Math.round(ttl * 0.1 * (Math.random() * 2 - 1));
+    // cùng hết hạn một lượt. Tắt jitter cho dữ liệu bảo mật (blacklist token,
+    // OTP) — rút ngắn TTL ở đó đồng nghĩa token đã logout "sống lại".
+    const jitter =
+      options.jitter === false ? 0 : Math.round(ttl * 0.1 * (Math.random() * 2 - 1));
     const finalTtl = Math.max(1, ttl + jitter);
 
     await redisClient.set(key, JSON.stringify(value), {

@@ -1,26 +1,42 @@
 import { z } from "zod";
 
-// Schema cơ bản danh mục
-const categoryBase = z.object({
+const emptyToNull = (val: unknown) => (val === "" ? null : val);
+
+// Các trường cơ bản — không có .default() (xem lỗi 0.18)
+const categoryFields = {
   name: z.string().trim().min(2, "Tên danh mục tối thiểu 2 ký tự").max(150),
-  description: z.string().nullable().optional(),
-  parentId: z
-    .string()
-    .uuid("Parent ID phải là UUID hợp lệ")
-    .nullable()
-    .optional(),
-  thumbnailUrl: z.string().url("Link ảnh không hợp lệ").nullable().optional(),
-  sortOrder: z.coerce.number().int().default(0),
-  status: z.enum(["active", "hidden"]).default("active"),
-  metaTitle: z.string().max(255).nullable().optional(),
-  metaDescription: z.string().nullable().optional(),
+  description: z.preprocess(emptyToNull, z.string().max(2000).nullable()),
+  parentId: z.preprocess(
+    emptyToNull,
+    z.string().uuid("Parent ID phải là UUID hợp lệ").nullable(),
+  ),
+  thumbnailUrl: z.string().url("Link ảnh không hợp lệ").nullable(),
+  sortOrder: z.coerce.number().int().min(0),
+  status: z.enum(["active", "hidden"]),
+  metaTitle: z.preprocess(emptyToNull, z.string().max(255).nullable()),
+  metaDescription: z.preprocess(emptyToNull, z.string().max(500).nullable()),
+};
+
+export const CreateCategorySchema = z.object({
+  name: categoryFields.name,
+  description: categoryFields.description.optional(),
+  parentId: categoryFields.parentId.optional(),
+  thumbnailUrl: categoryFields.thumbnailUrl.optional(),
+  sortOrder: categoryFields.sortOrder.default(0),
+  status: categoryFields.status.default("active"),
+  metaTitle: categoryFields.metaTitle.optional(),
+  metaDescription: categoryFields.metaDescription.optional(),
 });
 
-export const CreateCategorySchema = categoryBase;
-
-export const UpdateCategorySchema = categoryBase.partial().extend({
-  thumbnailEmpty: z.coerce.boolean().optional(),
-});
+export const UpdateCategorySchema = z
+  .object({
+    ...categoryFields,
+    thumbnailEmpty: z.preprocess(
+      (val) => val === true || val === "true" || val === "1",
+      z.boolean(),
+    ),
+  })
+  .partial();
 
 export const CategoryIdParamSchema = z.object({
   id: z.string().uuid("ID danh mục phải là UUID hợp lệ"),

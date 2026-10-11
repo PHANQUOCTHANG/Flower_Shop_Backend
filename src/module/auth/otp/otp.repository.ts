@@ -1,41 +1,64 @@
 import { PrismaClient, Otp } from "@prisma/client";
 
+// Mục đích của OTP — tách kho để OTP quên mật khẩu không dùng được cho đăng ký và ngược lại
+export type OtpPurpose = "REGISTER" | "RESET_PASSWORD";
+
 export interface IOtpRepository {
-  create(data: any): Promise<Otp>;
-  findValidByEmail(email: string): Promise<Otp | null>;
+  create(data: {
+    email: string;
+    otpHash: string;
+    expiresAt: Date;
+    purpose: OtpPurpose;
+  }): Promise<Otp>;
+  findValid(email: string, purpose: OtpPurpose): Promise<Otp | null>;
+  incrementAttempts(id: string): Promise<number>;
   markVerified(id: string): Promise<void>;
-  deleteByEmail(email: string): Promise<void>;
+  deleteByEmail(email: string, purpose?: OtpPurpose): Promise<void>;
 }
 
 export class OtpRepository implements IOtpRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
   // Lưu mã OTP mới vào database
-  async create(data: any): Promise<Otp> {
+  async create(data: {
+    email: string;
+    otpHash: string;
+    expiresAt: Date;
+    purpose: OtpPurpose;
+  }): Promise<Otp> {
     return this.prisma.otp.create({
       data: {
         email: data.email,
         otpHash: data.otpHash,
         expiresAt: data.expiresAt,
+        purpose: data.purpose,
       },
     });
   }
 
-  // Tìm kiếm mã OTP hợp lệ: chưa dùng, đúng email và còn trong thời gian hiệu lực
-  async findValidByEmail(email: string): Promise<Otp | null> {
+  // Mã OTP còn hạn, đúng email và đúng mục đích (lấy bản mới nhất)
+  async findValid(email: string, purpose: OtpPurpose): Promise<Otp | null> {
     return this.prisma.otp.findFirst({
       where: {
         email,
-        expiresAt: {
-          gt: new Date(), // Phải lớn hơn thời gian hiện tại (gt: greater than)
-        },
+        purpose,
+        expiresAt: { gt: new Date() },
       },
-      // Ưu tiên lấy bản ghi mới nhất nếu có nhiều mã trùng lặp
       orderBy: { createdAt: "desc" },
     });
   }
 
-  // Cập nhật trạng thái đã xác thực (verified = true) cho mã OTP
+  // Tăng số lần nhập sai, trả về số lần hiện tại
+  async incrementAttempts(id: string): Promise<number> {
+    const updated = await this.prisma.otp.update({
+      where: { id },
+      data: { attempts: { increment: 1 } },
+      select: { attempts: true },
+    });
+    return updated.attempts;
+  }
+
+  // Đánh dấu đã xác thực (dùng cho bước quên mật khẩu, trước khi đổi mật khẩu)
   async markVerified(id: string): Promise<void> {
     await this.prisma.otp.update({
       where: { id },
@@ -43,10 +66,10 @@ export class OtpRepository implements IOtpRepository {
     });
   }
 
-  // Xóa sạch các mã OTP cũ hoặc đã hết hạn của một email để tối ưu dung lượng DB
-  async deleteByEmail(email: string): Promise<void> {
+  // Xoá OTP của một email (theo mục đích nếu có)
+  async deleteByEmail(email: string, purpose?: OtpPurpose): Promise<void> {
     await this.prisma.otp.deleteMany({
-      where: { email },
+      where: { email, ...(purpose ? { purpose } : {}) },
     });
   }
 }

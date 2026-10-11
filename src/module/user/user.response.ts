@@ -8,9 +8,13 @@ export class UserResponseDto {
   phone: string | null;
   role: UserRole;
   avatar: string | null;
-  status: "ACTIVE" | "INACTIVE";
+  // ACTIVE: đang hoạt động | INACTIVE: chưa xác thực email | BLOCKED: bị khoá
+  status: "ACTIVE" | "INACTIVE" | "BLOCKED";
+  blockedAt: string | null;
+  blockedReason: string | null;
   emailVerified: boolean;
   provider: AuthProvider;
+  hasPassword: boolean;
   lastLogin: string | null;
   createdAt: string;
   updatedAt: string;
@@ -22,20 +26,21 @@ export class UserResponseDto {
     this.phone = user.phone;
     this.role = user.role;
     this.avatar = user.avatar;
-    this.status = user.isActive ? "ACTIVE" : "INACTIVE";
+    this.status = user.blockedAt ? "BLOCKED" : user.isActive ? "ACTIVE" : "INACTIVE";
+    this.blockedAt = user.blockedAt?.toISOString() ?? null;
+    this.blockedReason = user.blockedReason ?? null;
     this.emailVerified = user.emailVerified;
     this.provider = user.provider;
+    this.hasPassword = !!user.password;
     this.lastLogin = user.lastLogin?.toISOString() ?? null;
     this.createdAt = user.createdAt.toISOString();
     this.updatedAt = user.updatedAt.toISOString();
   }
 
-  // Chuyển đổi một user thành DTO
   static from(user: User): UserResponseDto {
     return new UserResponseDto(user);
   }
 
-  // Chuyển đổi danh sách users thành DTO
   static fromList(users: User[]): UserResponseDto[] {
     return users.map((u) => new UserResponseDto(u));
   }

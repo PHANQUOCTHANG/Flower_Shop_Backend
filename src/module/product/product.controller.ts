@@ -3,6 +3,7 @@ import { productService, imageService } from "@/config/container";
 import { ApiResponse } from "@/utils/apiResponse";
 import asyncHandler from "@/utils/asyncHandler";
 import { normalizeQueryProduct } from "@/module/product/product.type";
+import { isStaffRole } from "@/middleware/auth.middleware";
 
 // Trích xuất file từ request theo field name
 function extractFiles(req: Request, field: string): Express.Multer.File[] {
@@ -50,7 +51,7 @@ export const createProduct = asyncHandler(
 export const getProducts = asyncHandler(
   async (req: Request, res: Response): Promise<Response> => {
     const query = normalizeQueryProduct(req.query);
-    const result = await productService.findAll(query);
+    const result = await productService.findAll(query, isStaffRole(req.user?.role));
     return res.status(200).json(ApiResponse.paginate(result));
   },
 );
@@ -66,7 +67,8 @@ export const getProduct = asyncHandler(
 // [GET] /api/v1/products/grouped-by-category - Lấy sản phẩm gom theo danh mục
 export const getProductsGroupedByCategory = asyncHandler(
   async (req: Request, res: Response): Promise<Response> => {
-    const limit = parseInt(req.query.limit as string) || 20;
+    // Giới hạn để route công khai không kéo toàn bộ bảng sản phẩm
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 8, 1), 12);
     const data = await productService.findGroupedByCategory(limit);
     return res.status(200).json(ApiResponse.success(data));
   },
@@ -76,7 +78,10 @@ export const getProductsGroupedByCategory = asyncHandler(
 // [GET] /api/v1/products/slug/:slug - Lấy sản phẩm theo slug
 export const getProductBySlug = asyncHandler(
   async (req: Request, res: Response): Promise<Response> => {
-    const data = await productService.findBySlug(req.params.slug as string);
+    const data = await productService.findBySlug(
+      req.params.slug as string,
+      isStaffRole(req.user?.role),
+    );
     return res.status(200).json(ApiResponse.success(data));
   },
 );

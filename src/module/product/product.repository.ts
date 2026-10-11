@@ -5,9 +5,11 @@ import { getSearchPattern } from "@/utils/searchUtils";
 
 export interface IProductRepository {
   create(data: any): Promise<Product>;
-  findAll(query: ProductQuery): Promise<IPaginatedResult<Product>>;
+  findAll(query: ProductQuery, includeStatusCounts?: boolean): Promise<IPaginatedResult<Product>>;
   findById(id: string): Promise<Product | null>;
-  findBySlug(slug: string): Promise<Product | null>;
+  // includeHidden = true: trả cả sản phẩm ẩn/nháp (admin, kiểm tra trùng slug)
+  findBySlug(slug: string, includeHidden?: boolean): Promise<Product | null>;
+  countReferences(id: string): Promise<{ orderItems: number; reviews: number }>;
   updateById(id: string, data: any): Promise<Product | null>;
   softDelete(id: string): Promise<void>;
   findGroupedByCategory(
@@ -103,12 +105,13 @@ export class ProductRepository implements IProductRepository {
       ];
     }
 
-    // Lọc theo danh mục
+    // Lọc theo danh mục (so khớp chính xác slug — "hoa" không được khớp mọi slug chứa "hoa")
     if (query.category) {
       (where as any).categories = {
         some: {
           category: {
-            slug: { contains: query.category, mode: "insensitive" },
+            slug: { equals: query.category, mode: "insensitive" },
+            deletedAt: null,
           },
         },
       };
@@ -138,7 +141,10 @@ export class ProductRepository implements IProductRepository {
   }
 
   // Lấy danh sách sản phẩm với phân trang và lọc
-  async findAll(query: ProductQuery): Promise<IPaginatedResult<Product>> {
+  async findAll(
+    query: ProductQuery,
+    includeStatusCounts = false,
+  ): Promise<IPaginatedResult<Product>> {
     const page = Math.max(query.page ?? 1, 1);
     const limit = Math.min(query.limit ?? 10, 100);
 
@@ -146,7 +152,7 @@ export class ProductRepository implements IProductRepository {
       deletedAt: null,
     };
 
-    // Lọc theo trạng thái
+    // Lọc theo trạng thái (service đã ép "active" cho khách)
     if (query.status === "all") {
       // Bỏ qua lọc để admin xem tất cả
     } else if (query.status) {
@@ -170,7 +176,7 @@ export class ProductRepository implements IProductRepository {
         },
       }),
       this.prisma.product.count({ where }),
-      this.getStatusCounts(),
+      includeStatusCounts ? this.getStatusCounts() : Promise.resolve(undefined),
     ]);
 
     return {
@@ -179,8 +185,17 @@ export class ProductRepository implements IProductRepository {
       page,
       limit,
       totalPages: Math.ceil(total / limit),
-      statusCounts,
+      ...(statusCounts ? { statusCounts } : {}),
     };
+  }
+
+  // Số dòng đơn / đánh giá đang tham chiếu sản phẩm — dùng để chặn xoá cứng
+  async countReferences(id: string): Promise<{ orderItems: number; reviews: number }> {
+    const [orderItems, reviews] = await Promise.all([
+      this.prisma.orderItem.count({ where: { productId: id } }),
+      this.prisma.review.count({ where: { productId: id } }),
+    ]);
+    return { orderItems, reviews };
   }
 
   // Lấy danh sách sản phẩm trong thùng rác (đã xóa mềm) với phân trang và lọc
@@ -255,10 +270,10 @@ export class ProductRepository implements IProductRepository {
     }) as Promise<Product | null>;
   }
 
-  // Tìm sản phẩm theo slug (dành cho khách hàng)
-  async findBySlug(slug: string): Promise<Product | null> {
+  // Tìm sản phẩm theo slug (khách hàng: chỉ sản phẩm đang bán)
+  async findBySlug(slug: string, includeHidden = false): Promise<Product | null> {
     return this.prisma.product.findFirst({
-      where: { slug, deletedAt: null },
+      where: { slug, deletedAt: null, ...(includeHidden ? {} : { status: "active" }) },
       include: {
         images: { orderBy: { sortOrder: "asc" } },
         categories: { include: { category: true } },

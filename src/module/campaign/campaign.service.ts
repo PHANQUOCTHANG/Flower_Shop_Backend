@@ -4,6 +4,7 @@ import { CreateCampaignDto, UpdateCampaignDto } from "./campaign.request";
 import { CampaignResponse } from "./campaign.response";
 import { IPaginatedResult } from "@/utils/query";
 import logger from "@/utils/logger";
+import { ACTIVE_SALE_CACHE_KEY } from "./sale-pricing.service";
 import {
   getCache,
   setCache,
@@ -264,7 +265,8 @@ export class CampaignService implements ICampaignService {
       deleteCacheByPattern(`${this.CACHE_KEY}:list:*`),
       deleteCache(`${this.CACHE_KEY}:active`),
       deleteCacheByPattern(`${this.CACHE_KEY}:active:items:*`),
-      deleteCache(`orders:active_campaign`), // Xóa cache campaign trong order service
+      deleteCache(ACTIVE_SALE_CACHE_KEY), // Bản đồ giá sale dùng chung cho product/cart/wishlist
+      deleteCacheByPattern(`products:*`), // Giá hiệu lực đổi → danh sách/chi tiết sản phẩm đổi
     ]);
   }
 }

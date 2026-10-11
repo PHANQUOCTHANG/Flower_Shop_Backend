@@ -1,141 +1,116 @@
 import bcrypt from "bcrypt";
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import AppError from "@/utils/appError";
-import { IOtpRepository } from "@/module/auth/otp/otp.repository";
+import { IOtpRepository, OtpPurpose } from "@/module/auth/otp/otp.repository";
 import { IUserRepository } from "@/module/user/user.repository";
 import { emailService } from "@/config/container";
 import { OtpSentResponseDto, OtpVerifiedResponseDto } from "./otp.response";
-import { getCache, setCache, deleteCache } from "@/utils/cache";
 
 export interface IOtpService {
-  send(email: string): Promise<OtpSentResponseDto>;
+  // Gửi OTP theo mục đích. Với RESET_PASSWORD, email không tồn tại cũng trả về
+  // thành công (không tiết lộ email có trong hệ thống hay không).
+  send(email: string, purpose: OtpPurpose): Promise<OtpSentResponseDto>;
+  // Quên mật khẩu: xác thực OTP và cấp resetToken dùng một lần
   verify(email: string, otp: string): Promise<OtpVerifiedResponseDto>;
+  // Đăng ký: xác thực OTP kích hoạt tài khoản
   verifyRegister(email: string, otp: string): Promise<void>;
 }
 
+const MAX_ATTEMPTS = 5;
+
 export class OtpService implements IOtpService {
-  private readonly CACHE_KEY_PREFIX = "otp:";
-  private readonly OTP_TTL = 300; // 5 phút (tương ứng với logic của bạn)
+  private readonly OTP_TTL = 300; // 5 phút
+  private readonly RESET_TOKEN_TTL = "15m";
 
   constructor(
     private readonly otpRepo: IOtpRepository,
     private readonly userRepo: IUserRepository,
   ) {}
 
-  // Tạo, lưu trữ OTP và gửi qua email cho người dùng
-  async send(email: string): Promise<OtpSentResponseDto> {
-    // 1. Kiểm tra tài khoản có tồn tại để tránh gửi mail rác
+  async send(email: string, purpose: OtpPurpose): Promise<OtpSentResponseDto> {
+    const expiresAt = new Date(Date.now() + this.OTP_TTL * 1000);
     const user = await this.userRepo.findByEmail(email);
-    if (!user) throw new AppError("Email không tồn tại trên hệ thống.", 404);
 
-    // 2. Tạo mã 6 số ngẫu nhiên và băm mật mã để lưu trữ bảo mật
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // Quên mật khẩu: không có tài khoản (hoặc tài khoản Google chưa có mật khẩu
+    // vẫn được đặt mật khẩu) → im lặng trả về như đã gửi, chống dò email.
+    if (!user) {
+      if (purpose === "RESET_PASSWORD") return new OtpSentResponseDto(expiresAt);
+      throw new AppError("Email không tồn tại trên hệ thống.", 404);
+    }
+    if (user.blockedAt) {
+      throw new AppError("Tài khoản đã bị khóa. Vui lòng liên hệ hỗ trợ.", 403);
+    }
+
+    // crypto.randomInt: an toàn hơn Math.random cho mã xác thực
+    const otp = crypto.randomInt(100000, 1000000).toString();
     const otpHash = await bcrypt.hash(otp, 10);
-    const expiresAt = new Date(Date.now() + this.OTP_TTL * 1000); // Hiệu lực trong 5 phút
 
-    // 3. Dọn dẹp tất cả các mã cũ của email này trước khi tạo mới
-    // [Cache] Redis setCache với cùng một key sẽ tự động ghi đè mã cũ
-    const cacheKey = `${this.CACHE_KEY_PREFIX}${email}`;
+    // Mỗi email + mục đích chỉ có một OTP hiệu lực tại một thời điểm
+    await this.otpRepo.deleteByEmail(email, purpose);
+    await this.otpRepo.create({ email, otpHash, expiresAt, purpose });
 
-    // 4. Ghi nhận mã OTP mới vào cơ sở dữ liệu (Hoặc Redis)
-    // Ở đây ta lưu OTP vào Redis thay vì DB để tăng tốc độ và tự động hết hạn
-    await setCache(cacheKey, { otpHash, email }, this.OTP_TTL);
-
-    // Lưu song song vào Repo nếu bạn vẫn muốn giữ lịch sử trong DB (optional)
-    await this.otpRepo.deleteByEmail(email);
-    await this.otpRepo.create({
-      email,
-      otpHash,
-      expiresAt,
-    });
-
-    // 5. Gửi email thực tế (Hủy OTP trong DB/Cache nếu nhà cung cấp email lỗi)
     try {
       await emailService.sendOtp(email, otp);
-      return new OtpSentResponseDto(expiresAt);
-    } catch (error) {
-      // [Cache] Xóa cache nếu gửi mail thất bại
-      await deleteCache(cacheKey);
-      await this.otpRepo.deleteByEmail(email);
+    } catch {
+      await this.otpRepo.deleteByEmail(email, purpose);
       throw new AppError("Không thể gửi email OTP, vui lòng thử lại sau.", 500);
     }
+
+    return new OtpSentResponseDto(expiresAt);
   }
 
-  // Xác thực mã OTP và cấp mã Token tạm thời để đặt lại mật khẩu
-  async verify(email: string, otp: string): Promise<OtpVerifiedResponseDto> {
-    // 1. Truy vấn mã OTP mới nhất và còn hạn sử dụng
-    // [Cache] Lấy từ Redis trước để đạt tốc độ tối đa
-    const cacheKey = `${this.CACHE_KEY_PREFIX}${email}`;
-    const cachedRecord = await getCache<{ otpHash: string; email: string }>(
-      cacheKey,
-    );
-
-    // Nếu không có trong cache, kiểm tra lại trong DB (đề phòng Redis restart hoặc fallback)
-    let record = cachedRecord;
+  // So khớp OTP với bản ghi; sai quá MAX_ATTEMPTS lần thì huỷ OTP
+  private async checkOtp(email: string, otp: string, purpose: OtpPurpose) {
+    const record = await this.otpRepo.findValid(email, purpose);
     if (!record) {
-      const dbRecord = await this.otpRepo.findValidByEmail(email);
-      if (!dbRecord) {
-        throw new AppError("Mã OTP đã hết hạn hoặc không tồn tại.", 400);
-      }
-      record = { otpHash: dbRecord.otpHash, email: dbRecord.email };
+      throw new AppError("Mã OTP đã hết hạn hoặc không tồn tại.", 400);
     }
 
-    // 2. Kiểm tra tính chính xác của mã OTP người dùng nhập vào
     const isValid = await bcrypt.compare(otp, record.otpHash);
-    if (!isValid) throw new AppError("Mã OTP không chính xác.", 400);
+    if (!isValid) {
+      const attempts = await this.otpRepo.incrementAttempts(record.id);
+      if (attempts >= MAX_ATTEMPTS) {
+        await this.otpRepo.deleteByEmail(email, purpose);
+        throw new AppError(
+          "Bạn đã nhập sai quá nhiều lần. Vui lòng yêu cầu mã OTP mới.",
+          400,
+        );
+      }
+      throw new AppError(
+        `Mã OTP không chính xác. Còn ${MAX_ATTEMPTS - attempts} lần thử.`,
+        400,
+      );
+    }
 
-    // 3. Đánh dấu mã đã xác thực để không thể tái sử dụng
-    // [Cache] Xóa OTP ngay sau khi verify thành công
-    await deleteCache(cacheKey);
+    return record;
+  }
 
-    // Đồng bộ trạng thái với DB nếu dùng Repo
-    const dbRecordFull = await this.otpRepo.findValidByEmail(email);
-    if (dbRecordFull) await this.otpRepo.markVerified(dbRecordFull.id);
+  async verify(email: string, otp: string): Promise<OtpVerifiedResponseDto> {
+    const record = await this.checkOtp(email, otp, "RESET_PASSWORD");
 
-    // 4. Lấy thông tin user hiện tại để đưa vào Token
     const user = await this.userRepo.findByEmail(email);
     if (!user) throw new AppError("Người dùng không còn tồn tại.", 404);
 
-    // 5. Tạo Reset Token (JWT) có thời hạn ngắn để thực hiện bước đổi pass
     const resetSecret = process.env.JWT_RESET_SECRET;
     if (!resetSecret) throw new AppError("Lỗi cấu hình bảo mật hệ thống.", 500);
 
+    // Đánh dấu đã xác thực; bản ghi OTP được giữ lại làm "vé" dùng một lần cho
+    // bước đặt lại mật khẩu (resetPassword sẽ xoá nó).
+    await this.otpRepo.markVerified(record.id);
+
     const resetToken = jwt.sign(
-      {
-        userId: user.id,
-        email: user.email,
-        scope: "reset_password",
-      },
+      { userId: user.id, email: user.email, otpId: record.id, scope: "reset_password" },
       resetSecret,
-      { expiresIn: "15m" },
+      { expiresIn: this.RESET_TOKEN_TTL },
     );
 
     return new OtpVerifiedResponseDto(resetToken);
   }
 
-  // Xác thực mã OTP cho Đăng ký (không sinh resetToken)
   async verifyRegister(email: string, otp: string): Promise<void> {
-    const cacheKey = `${this.CACHE_KEY_PREFIX}${email}`;
-    const cachedRecord = await getCache<{ otpHash: string; email: string }>(
-      cacheKey,
-    );
-
-    let record = cachedRecord;
-    if (!record) {
-      const dbRecord = await this.otpRepo.findValidByEmail(email);
-      if (!dbRecord) {
-        throw new AppError("Mã OTP đã hết hạn hoặc không tồn tại.", 400);
-      }
-      record = { otpHash: dbRecord.otpHash, email: dbRecord.email };
-    }
-
-    const isValid = await bcrypt.compare(otp, record.otpHash);
-    if (!isValid) throw new AppError("Mã OTP không chính xác.", 400);
-
-    // Xóa OTP
-    await deleteCache(cacheKey);
-    const dbRecordFull = await this.otpRepo.findValidByEmail(email);
-    if (dbRecordFull) await this.otpRepo.markVerified(dbRecordFull.id);
+    await this.checkOtp(email, otp, "REGISTER");
+    // OTP đăng ký chỉ dùng một lần
+    await this.otpRepo.deleteByEmail(email, "REGISTER");
   }
 }
-

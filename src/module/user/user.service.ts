@@ -1,11 +1,14 @@
 import bcrypt from "bcrypt";
+import { Prisma } from "@prisma/client";
 import AppError from "@/utils/appError";
 import { IUserRepository } from "@/module/user/user.repository";
 import { UserResponseDto } from "@/module/user/user.response";
 import {
   UpdateUserRequestDto,
   CreateUserRequestDto,
+  UpdateProfileRequestDto,
 } from "@/module/user/user.request";
+import { IRefreshTokenRepository } from "@/module/auth/refreshToken/refreshToken.repository";
 import {
   getCache,
   setCache,
@@ -19,64 +22,60 @@ export interface IUserService {
   create(dto: CreateUserRequestDto): Promise<UserResponseDto>;
   findAll(query?: any): Promise<any>;
   findById(id: string): Promise<UserResponseDto>;
-  update(id: string, dto: UpdateUserRequestDto): Promise<UserResponseDto>;
-  delete(id: string): Promise<void>;
+  update(id: string, dto: UpdateUserRequestDto, actorId: string): Promise<UserResponseDto>;
+  updateProfile(id: string, dto: UpdateProfileRequestDto): Promise<UserResponseDto>;
+  updateAvatar(id: string, avatarUrl: string): Promise<UserResponseDto>;
+  delete(id: string, actorId: string): Promise<void>;
 }
 
 export class UserService implements IUserService {
   private readonly CACHE_KEY = "users";
-  private readonly CACHE_TTL_LIST = 600; // 10 phút - danh sách user (ít thay đổi)
-  private readonly CACHE_TTL_DETAIL = 900; // 15 phút - chi tiết user (rất ít thay đổi)
-  private readonly CACHE_TTL_NOT_FOUND = 30; // 30 giây - chống penetration cho id không tồn tại
+  private readonly CACHE_TTL_LIST = 600;
+  private readonly CACHE_TTL_DETAIL = 900;
+  private readonly CACHE_TTL_NOT_FOUND = 30;
 
-  constructor(private readonly userRepo: IUserRepository) {}
+  constructor(
+    private readonly userRepo: IUserRepository,
+    private readonly refreshRepo: IRefreshTokenRepository,
+  ) {}
 
-  // Tạo người dùng mới
   async create(dto: CreateUserRequestDto): Promise<UserResponseDto> {
-    // Kiểm tra email đã tồn tại
     const existed = await this.userRepo.findByEmail(dto.email);
     if (existed) throw new AppError("Email đã tồn tại", 409);
 
-    // Hash mật khẩu (nếu có)
     const passwordHash = dto.password
       ? await bcrypt.hash(dto.password, 10)
       : undefined;
 
-    // Tạo user mới
+    // Tài khoản do admin tạo được coi là đã kích hoạt
     const user = await this.userRepo.create({
       ...dto,
       password: passwordHash,
+      isActive: true,
+      emailVerified: true,
     });
 
-    // Xóa cache danh sách (user mới được thêm)
     await deleteCacheByPattern(`${this.CACHE_KEY}:list:*`);
 
     return UserResponseDto.from(user);
   }
 
-  // Lấy danh sách người dùng (phân trang, tìm kiếm, lọc)
   async findAll(query: any): Promise<any> {
-    // Tạo cache key từ query parameters
     const cacheKey = `${this.CACHE_KEY}:list:${JSON.stringify(query)}`;
     const cached = await getCache<any>(cacheKey);
     if (cached) return cached;
 
-    // Lấy từ DB
     const result = await this.userRepo.findAll(query);
     const response = {
       ...result,
       data: UserResponseDto.fromList(result.data),
     };
 
-    // Lưu cache (10 phút - danh sách user ít thay đổi)
     await setCache(cacheKey, response, this.CACHE_TTL_LIST);
-
     return response;
   }
 
-  // Lấy chi tiết người dùng theo ID
   async findById(id: string): Promise<UserResponseDto> {
-    // Kiểm tra cache trước
     const cacheKey = `${this.CACHE_KEY}:id:${id}`;
     const cached = await getCache<UserResponseDto | typeof CACHE_NULL>(cacheKey);
     if (cached) {
@@ -84,7 +83,6 @@ export class UserService implements IUserService {
       return cached as UserResponseDto;
     }
 
-    // Lấy từ DB
     const user = await this.userRepo.findById(id);
     if (!user) {
       await setCache(cacheKey, CACHE_NULL, this.CACHE_TTL_NOT_FOUND);
@@ -92,55 +90,104 @@ export class UserService implements IUserService {
     }
 
     const response = UserResponseDto.from(user);
-
-    // Lưu cache (15 phút - chi tiết user rất ít thay đổi)
     await setCache(cacheKey, response, this.CACHE_TTL_DETAIL);
-
     return response;
   }
 
-  // Cập nhật thông tin người dùng
+  // Admin cập nhật người dùng (vai trò, khoá/mở khoá, đặt lại mật khẩu, hồ sơ)
   async update(
     id: string,
     dto: UpdateUserRequestDto,
+    actorId: string,
   ): Promise<UserResponseDto> {
-    // Kiểm tra người dùng có tồn tại
     const exists = await this.userRepo.findById(id);
     if (!exists) throw new AppError("Người dùng không tồn tại", 404);
 
-    const updateData: any = { ...dto };
+    const { blocked, blockedReason, password, role, ...rest } = dto;
+    const updateData: Prisma.UserUpdateInput = { ...rest };
+    let mustRevokeSessions = false;
 
-    // Hash mật khẩu mới (nếu có)
-    if (dto.password) {
-      updateData.password = await bcrypt.hash(dto.password, 10);
+    // Không cho tự khoá / tự hạ quyền chính mình
+    if (id === actorId) {
+      if (blocked === true) throw new AppError("Bạn không thể tự khoá tài khoản của mình", 400);
+      if (role && role !== exists.role) {
+        throw new AppError("Bạn không thể tự thay đổi vai trò của mình", 400);
+      }
     }
 
-    // Cập nhật user
+    if (role && role !== exists.role) {
+      if (exists.role === "ADMIN" && (await this.userRepo.countActiveAdmins()) <= 1) {
+        throw new AppError("Không thể hạ quyền quản trị viên cuối cùng", 400);
+      }
+      updateData.role = role;
+      mustRevokeSessions = true;
+    }
+
+    if (password) {
+      updateData.password = await bcrypt.hash(password, 10);
+      mustRevokeSessions = true;
+    }
+
+    if (blocked !== undefined) {
+      if (blocked) {
+        if (exists.role === "ADMIN" && (await this.userRepo.countActiveAdmins()) <= 1) {
+          throw new AppError("Không thể khoá quản trị viên cuối cùng", 400);
+        }
+        updateData.blockedAt = exists.blockedAt ?? new Date();
+        updateData.blockedReason = blockedReason ?? exists.blockedReason ?? null;
+        mustRevokeSessions = true;
+      } else {
+        updateData.blockedAt = null;
+        updateData.blockedReason = null;
+      }
+    } else if (blockedReason !== undefined) {
+      updateData.blockedReason = blockedReason;
+    }
+
     const updated = await this.userRepo.updateById(id, updateData);
     if (!updated) throw new AppError("Cập nhật thất bại", 500);
 
-    // Xóa cache liên quan
-    await Promise.all([
-      deleteCache(`${this.CACHE_KEY}:id:${id}`), // Cache chi tiết ID
-      deleteCacheByPattern(`${this.CACHE_KEY}:list:*`), // Cache danh sách
-    ]);
+    // Khoá / đổi quyền / đổi mật khẩu → kết thúc mọi phiên đăng nhập hiện có
+    if (mustRevokeSessions) {
+      await this.refreshRepo.revokeAllByUser(id);
+    }
 
+    await this.invalidate(id);
     return UserResponseDto.from(updated);
   }
 
-  // Xóa mềm người dùng
-  async delete(id: string): Promise<void> {
-    // Kiểm tra người dùng có tồn tại
+  // Người dùng tự sửa hồ sơ
+  async updateProfile(id: string, dto: UpdateProfileRequestDto): Promise<UserResponseDto> {
+    const updated = await this.userRepo.updateById(id, dto);
+    if (!updated) throw new AppError("Người dùng không tồn tại", 404);
+    await this.invalidate(id);
+    return UserResponseDto.from(updated);
+  }
+
+  async updateAvatar(id: string, avatarUrl: string): Promise<UserResponseDto> {
+    const updated = await this.userRepo.updateById(id, { avatar: avatarUrl });
+    if (!updated) throw new AppError("Người dùng không tồn tại", 404);
+    await this.invalidate(id);
+    return UserResponseDto.from(updated);
+  }
+
+  async delete(id: string, actorId: string): Promise<void> {
     const exists = await this.userRepo.findById(id);
     if (!exists) throw new AppError("Người dùng không tồn tại để xóa", 404);
+    if (id === actorId) throw new AppError("Bạn không thể xoá tài khoản của chính mình", 400);
+    if (exists.role === "ADMIN" && (await this.userRepo.countActiveAdmins()) <= 1) {
+      throw new AppError("Không thể xoá quản trị viên cuối cùng", 400);
+    }
 
-    // Đánh dấu xóa mềm
     await this.userRepo.softDelete(id);
+    await this.refreshRepo.revokeAllByUser(id);
+    await this.invalidate(id);
+  }
 
-    // Xóa cache liên quan
+  private async invalidate(id: string) {
     await Promise.all([
-      deleteCache(`${this.CACHE_KEY}:id:${id}`), // Cache chi tiết ID
-      deleteCacheByPattern(`${this.CACHE_KEY}:list:*`), // Cache danh sách (bị ảnh hưởng bởi xóa)
+      deleteCache(`${this.CACHE_KEY}:id:${id}`),
+      deleteCacheByPattern(`${this.CACHE_KEY}:list:*`),
     ]);
   }
 }

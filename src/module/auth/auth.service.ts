@@ -12,19 +12,16 @@ import {
   ChangePasswordRequest,
 } from "./auth.request";
 import { AuthResponseDto } from "./auth.response";
-import {
-  getCache,
-  setCache,
-  deleteCache,
-} from "@/utils/cache";
+import { setCache, deleteCache } from "@/utils/cache";
 import { OAuth2Client } from "google-auth-library";
+import { User } from "@prisma/client";
 
 // Kết quả nội bộ — thêm refreshTokenExpiresAt để controller set cookie chính xác
 interface AuthResult {
   accessToken: string;
   refreshToken: string;
-  refreshTokenExpiresAt: Date; // <-- thêm mới
-  user: any;
+  refreshTokenExpiresAt: Date;
+  user: User;
   rememberMe: boolean;
 }
 
@@ -35,14 +32,26 @@ export interface IAuthService {
   loginWithGoogle(idToken: string): Promise<AuthResponseDto>;
   refresh(refreshToken: string): Promise<AuthResponseDto>;
   logout(refreshToken: string, accessToken?: string): Promise<void>;
-  resetPassword(dto: ResetPasswordRequest): Promise<AuthResponseDto>;
+  resetPassword(dto: ResetPasswordRequest): Promise<void>;
   changePassword(userId: string, dto: ChangePasswordRequest): Promise<void>;
 }
 
-export class AuthService implements IAuthService {
-  private readonly CACHE_KEY_REFRESH = "auth:refresh:";
-  private readonly CACHE_KEY_BLACKLIST = "auth:blacklist:";
+// Một chỗ duy nhất quyết định tài khoản có được đăng nhập/giữ phiên hay không
+export const assertUserCanLogin = (user: User | null): User => {
+  if (!user || user.deletedAt) {
+    throw new AppError("Tài khoản không tồn tại", 401);
+  }
+  if (user.blockedAt) {
+    throw new AppError("Tài khoản đã bị khóa. Vui lòng liên hệ hỗ trợ.", 403);
+  }
+  if (!user.isActive) {
+    throw new AppError("Tài khoản chưa được kích hoạt. Vui lòng xác thực email.", 403);
+  }
+  return user;
+};
 
+export class AuthService implements IAuthService {
+  private readonly CACHE_KEY_BLACKLIST = "auth:blacklist:";
 
   constructor(
     private readonly userRepo: IUserRepository,
@@ -54,18 +63,16 @@ export class AuthService implements IAuthService {
   async register(dto: RegisterRequest): Promise<{ message: string }> {
     const existed = await this.userRepo.findByEmail(dto.email);
 
-    // Email đã tồn tại VÀ đã kích hoạt (verify OTP thành công) → thực sự trùng
-    if (existed && existed.isActive) {
+    // Chỉ cho đăng ký lại khi tài khoản cũ chưa từng xác thực email và không bị khoá.
+    // Tài khoản đã xác thực (dù đang bị khoá) → báo trùng, không cho ghi đè.
+    if (existed && (existed.emailVerified || existed.isActive || existed.blockedAt)) {
       throw new AppError("Email đã tồn tại trên hệ thống", 409);
     }
 
     const hashedPassword = await bcrypt.hash(dto.password, 10);
 
-    let user;
+    let user: User;
     if (existed) {
-      // Email đã đăng ký trước đó nhưng CHƯA verify OTP (bỏ dở, OTP hết hạn...)
-      // → không chặn, cho phép đăng ký lại: ghi đè thông tin + gửi OTP mới,
-      //   thay vì khoá email này vĩnh viễn.
       user = await this.userRepo.updateByEmail(dto.email, {
         fullName: dto.fullName,
         password: hashedPassword,
@@ -76,61 +83,58 @@ export class AuthService implements IAuthService {
         ...dto,
         password: hashedPassword,
         role: "CUSTOMER",
-        isActive: false, // User chưa active cho đến khi verify email
+        isActive: false, // Kích hoạt sau khi xác thực OTP
+        emailVerified: false,
       });
     }
 
-    // Gửi OTP xác thực
-    await this.otpService.send(user.email);
+    await this.otpService.send(user.email, "REGISTER");
 
     return { message: "Vui lòng kiểm tra email để nhận mã xác thực (OTP)." };
   }
 
   async verifyRegistration(email: string, otp: string): Promise<AuthResponseDto> {
-    // Xác thực OTP
+    const user = await this.userRepo.findByEmail(email);
+    if (!user) throw new AppError("Người dùng không tồn tại", 404);
+    if (user.blockedAt) {
+      throw new AppError("Tài khoản đã bị khóa. Vui lòng liên hệ hỗ trợ.", 403);
+    }
+    if (user.emailVerified && user.isActive) {
+      throw new AppError("Tài khoản đã được kích hoạt, vui lòng đăng nhập.", 400);
+    }
+
+    // Chỉ chấp nhận OTP mục đích REGISTER
     await this.otpService.verifyRegister(email, otp);
 
-    // Kích hoạt user
-    let user = await this.userRepo.findByEmail(email);
-    if (!user) throw new AppError("Người dùng không tồn tại", 404);
-
-    user = await this.userRepo.updateByEmail(email, {
+    const activated = await this.userRepo.updateByEmail(email, {
       isActive: true,
       emailVerified: true,
     });
 
-    // Tạo token (auto login)
-    const result = await this.generateAuthResult(user, false);
-    return AuthResponseDto.from(
-      result.user,
-      result.accessToken,
-      result.refreshToken,
-      result.refreshTokenExpiresAt,
-      result.rememberMe,
-    );
+    return this.toAuthResponse(await this.generateAuthResult(activated, false));
   }
 
   async login(dto: LoginRequest): Promise<AuthResponseDto> {
     const user = await this.userRepo.findByEmail(dto.email);
-    if (!user || !user.password || user.role !== dto.role) {
+    if (!user || !user.password) {
       throw new AppError("Email hoặc mật khẩu không chính xác", 401);
     }
 
     const isValid = await bcrypt.compare(dto.password, user.password);
-    if (!isValid)
+    if (!isValid) {
       throw new AppError("Email hoặc mật khẩu không chính xác", 401);
+    }
 
-    if (!user.isActive)
-      throw new AppError("Tài khoản đã bị khóa hoặc chưa kích hoạt", 403);
+    assertUserCanLogin(user);
 
-    const result = await this.generateAuthResult(user, dto.rememberMe);
-    return AuthResponseDto.from(
-      result.user,
-      result.accessToken,
-      result.refreshToken,
-      result.refreshTokenExpiresAt,
-      result.rememberMe,
-    );
+    // Trang đăng nhập admin có thể yêu cầu vai trò quản trị
+    if (dto.role && dto.role !== "CUSTOMER" && user.role === "CUSTOMER") {
+      throw new AppError("Tài khoản này không có quyền truy cập trang quản trị", 403);
+    }
+
+    await this.userRepo.updateById(user.id, { lastLogin: new Date() }).catch(() => null);
+
+    return this.toAuthResponse(await this.generateAuthResult(user, !!dto.rememberMe));
   }
 
   async loginWithGoogle(idToken: string): Promise<AuthResponseDto> {
@@ -139,29 +143,22 @@ export class AuthService implements IAuthService {
       throw new AppError("Google Client ID chưa được cấu hình", 500);
     }
 
+    // Chỉ chấp nhận ID token có audience đúng là app này — access token của
+    // một ứng dụng Google khác không thể dùng để đăng nhập.
     const client = new OAuth2Client(clientId);
     let payload;
     try {
-      const ticket = await client.verifyIdToken({
-        idToken,
-        audience: clientId,
-      });
+      const ticket = await client.verifyIdToken({ idToken, audience: clientId });
       payload = ticket.getPayload();
-    } catch (error) {
-      // Thử dùng như access_token nếu verifyIdToken thất bại
-      try {
-        const response = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        if (!response.ok) throw new Error("Invalid token");
-        payload = await response.json();
-      } catch (fetchError) {
-        throw new AppError("Token Google không hợp lệ hoặc đã hết hạn", 401);
-      }
+    } catch {
+      throw new AppError("Token Google không hợp lệ hoặc đã hết hạn", 401);
     }
 
-    if (!payload || !payload.email) {
+    if (!payload?.email || !payload.sub) {
       throw new AppError("Không lấy được thông tin email từ Google", 400);
+    }
+    if (payload.email_verified === false) {
+      throw new AppError("Email Google của bạn chưa được xác minh", 401);
     }
 
     const { email, sub: googleId, name, picture } = payload;
@@ -169,16 +166,18 @@ export class AuthService implements IAuthService {
     let user = await this.userRepo.findByEmail(email);
 
     if (user) {
-      if (user.provider !== "GOOGLE" || !user.providerId) {
+      if (user.blockedAt) {
+        throw new AppError("Tài khoản đã bị khóa. Vui lòng liên hệ hỗ trợ.", 403);
+      }
+      // Tài khoản local chưa xác thực email: Google đã xác minh email này → kích hoạt
+      if (user.provider !== "GOOGLE" || !user.providerId || !user.isActive) {
         user = await this.userRepo.updateByEmail(email, {
           provider: "GOOGLE",
           providerId: googleId,
+          isActive: true,
+          emailVerified: true,
           ...(user.avatar ? {} : { avatar: picture }),
         });
-      }
-      
-      if (!user.isActive) {
-        throw new AppError("Tài khoản đã bị khóa hoặc chưa kích hoạt", 403);
       }
     } else {
       user = await this.userRepo.create({
@@ -188,129 +187,120 @@ export class AuthService implements IAuthService {
         providerId: googleId,
         avatar: picture,
         role: "CUSTOMER",
+        isActive: true,
+        emailVerified: true,
       });
     }
 
-    const result = await this.generateAuthResult(user, true); // Keep login for longer via rememberMe=true
-    return AuthResponseDto.from(
-      result.user,
-      result.accessToken,
-      result.refreshToken,
-      result.refreshTokenExpiresAt,
-      result.rememberMe,
-    );
+    assertUserCanLogin(user);
+    await this.userRepo.updateById(user.id, { lastLogin: new Date() }).catch(() => null);
+
+    return this.toAuthResponse(await this.generateAuthResult(user, true));
   }
 
   async refresh(refreshToken: string): Promise<AuthResponseDto> {
     if (!refreshToken) throw new AppError("Không tìm thấy Refresh Token", 401);
 
     const refreshSecret = process.env.JWT_REFRESH_SECRET;
-    
-    // 1. Giải mã token để lấy payload
-    let decoded: any;
+
+    let decoded: { userId?: string; rememberMe?: boolean };
     try {
-        decoded = jwt.verify(refreshToken, refreshSecret as string);
-    } catch (err) {
-        throw new AppError("Refresh Token không hợp lệ hoặc đã hết hạn", 401);
+      decoded = jwt.verify(refreshToken, refreshSecret as string) as typeof decoded;
+    } catch {
+      throw new AppError("Refresh Token không hợp lệ hoặc đã hết hạn", 401);
     }
 
-    // 2. Lấy giá trị remember từ payload (Giả sử lúc Login Thắng lưu là { remember: boolean })
-    const isRememberMe = !!decoded.rememberMe;
+    // Luôn tra DB (token có index unique) — không tin cache để thu hồi có hiệu lực ngay
+    const stored = await this.refreshRepo.findValid(refreshToken);
+    if (!stored) throw new AppError("Phiên làm việc hết hạn", 401);
 
-    const cacheKey = `${this.CACHE_KEY_REFRESH}${refreshToken}`;
-    let userId = await getCache<string>(cacheKey);
+    const user = await this.userRepo.findById(stored.userId);
+    // Tài khoản bị khoá/xoá/hạ quyền → phiên cũ không được gia hạn
+    assertUserCanLogin(user);
 
-    if (!userId) {
-      const stored = await this.refreshRepo.findValid(refreshToken);
-      if (!stored) throw new AppError("Phiên làm việc hết hạn", 401);
-      userId = stored.userId;
-    }
+    await this.refreshRepo.revoke(refreshToken);
 
-    const user = await this.userRepo.findById(userId);
-    if (!user) throw new AppError("Người dùng không tồn tại", 404);
-
-    await Promise.all([
-      this.refreshRepo.revoke(refreshToken),
-      deleteCache(cacheKey),
-    ]);
-
-    const result = await this.generateAuthResult(user, isRememberMe);
-    return AuthResponseDto.from(
-      result.user,
-      result.accessToken,
-      result.refreshToken,
-      result.refreshTokenExpiresAt,
-      result.rememberMe,
-    );
+    return this.toAuthResponse(await this.generateAuthResult(user!, !!decoded.rememberMe));
   }
 
   async logout(refreshToken: string, accessToken?: string): Promise<void> {
-    if (!refreshToken) throw new AppError("Không tìm thấy Refresh Token", 401);
-
-    await Promise.all([
-      this.refreshRepo.revoke(refreshToken),
-      deleteCache(`${this.CACHE_KEY_REFRESH}${refreshToken}`),
-    ]);
+    if (refreshToken) {
+      await this.refreshRepo.revoke(refreshToken);
+    }
 
     if (accessToken) {
-      const decoded: any = jwt.decode(accessToken);
-      const remainingTime = decoded.exp - Math.floor(Date.now() / 1000);
-      if (remainingTime > 0) {
-        await setCache(
-          `${this.CACHE_KEY_BLACKLIST}${accessToken}`,
-          "true",
-          remainingTime,
-        );
+      const decoded = jwt.decode(accessToken) as { exp?: number } | null;
+      const exp = decoded?.exp;
+      if (exp) {
+        const remainingTime = exp - Math.floor(Date.now() / 1000);
+        if (remainingTime > 0) {
+          await setCache(
+            `${this.CACHE_KEY_BLACKLIST}${accessToken}`,
+            "true",
+            remainingTime,
+            { jitter: false },
+          );
+        }
       }
     }
   }
 
-  async resetPassword(dto: ResetPasswordRequest): Promise<AuthResponseDto> {
-    const record = await this.otpRepo.findValidByEmail(dto.email);
-    if (!record || !record.verified) {
-      throw new AppError("Mã OTP không hợp lệ hoặc chưa được xác thực", 400);
+  // Đặt lại mật khẩu bằng resetToken (nhận được sau khi xác thực OTP quên mật khẩu)
+  async resetPassword(dto: ResetPasswordRequest): Promise<void> {
+    const resetSecret = process.env.JWT_RESET_SECRET;
+    if (!resetSecret) throw new AppError("Lỗi cấu hình bảo mật hệ thống.", 500);
+
+    let payload: { userId?: string; email?: string; otpId?: string; scope?: string };
+    try {
+      payload = jwt.verify(dto.resetToken, resetSecret) as typeof payload;
+    } catch {
+      throw new AppError("Phiên đặt lại mật khẩu không hợp lệ hoặc đã hết hạn", 401);
+    }
+    if (payload.scope !== "reset_password" || !payload.email || !payload.otpId) {
+      throw new AppError("Phiên đặt lại mật khẩu không hợp lệ", 401);
     }
 
+    // Bản ghi OTP đã xác thực đóng vai trò "vé dùng một lần": không còn → token đã dùng
+    const record = await this.otpRepo.findValid(payload.email, "RESET_PASSWORD");
+    if (!record || record.id !== payload.otpId || !record.verified) {
+      throw new AppError("Phiên đặt lại mật khẩu đã được sử dụng hoặc hết hạn", 401);
+    }
 
-    const user = await this.userRepo.findByEmail(dto.email);
+    const user = await this.userRepo.findByEmail(payload.email);
+    if (!user || user.id !== payload.userId) {
+      throw new AppError("Người dùng không tồn tại", 404);
+    }
+    if (user.blockedAt) {
+      throw new AppError("Tài khoản đã bị khóa. Vui lòng liên hệ hỗ trợ.", 403);
+    }
 
-    if (!user) throw new AppError("Người dùng không tồn tại", 404);
-    const checkChangePassword = await bcrypt.compare(dto.newPassword, user.password as string);
-    if (checkChangePassword) {
-      throw new AppError("Mật khẩu mới không được trùng với mật khẩu cũ", 400);
+    if (user.password) {
+      const sameAsOld = await bcrypt.compare(dto.newPassword, user.password);
+      if (sameAsOld) {
+        throw new AppError("Mật khẩu mới không được trùng với mật khẩu cũ", 400);
+      }
     }
 
     const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
-    const userUpdate = await this.userRepo.updateByEmail(dto.email, {
-      password: hashedPassword,
-    });
-    
+    await this.userRepo.updateById(user.id, { password: hashedPassword });
 
     await Promise.all([
-      this.refreshRepo.revokeAllByUser(userUpdate.id),
-      this.otpRepo.deleteByEmail(dto.email),
-      deleteCache(`otp:${dto.email}`),
-      // Xóa cache user detail — mật khẩu vừa được thay đổi
-      deleteCache(`users:id:${userUpdate.id}`),
+      this.refreshRepo.revokeAllByUser(user.id), // Đăng xuất mọi thiết bị
+      this.otpRepo.deleteByEmail(payload.email, "RESET_PASSWORD"), // Vô hiệu hoá resetToken
+      deleteCache(`users:id:${user.id}`),
     ]);
-
-    const result = await this.generateAuthResult(userUpdate, false);
-    return AuthResponseDto.from(
-      result.user,
-      result.accessToken,
-      result.refreshToken,
-      result.refreshTokenExpiresAt,
-      result.rememberMe,
-    );
   }
 
-  async changePassword(
-    userId: string,
-    dto: ChangePasswordRequest,
-  ): Promise<void> {
+  async changePassword(userId: string, dto: ChangePasswordRequest): Promise<void> {
     const user = await this.userRepo.findById(userId);
-    if (!user || !user.password) {
+    if (!user) {
       throw new AppError("Người dùng không tồn tại", 404);
+    }
+    if (!user.password) {
+      throw new AppError(
+        "Tài khoản này đăng nhập bằng Google và chưa có mật khẩu. Hãy dùng chức năng quên mật khẩu để tạo mật khẩu.",
+        400,
+      );
     }
 
     const isValid = await bcrypt.compare(dto.currentPassword, user.password);
@@ -321,67 +311,52 @@ export class AuthService implements IAuthService {
     const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
     await this.userRepo.updateById(userId, { password: hashedPassword });
 
-    // Xóa cache refresh token cụ thể của user thay vì xóa của toàn hệ thống
-    const userTokens = await this.refreshRepo.findByUserId(userId);
-    const deleteCachePromises = userTokens.map((t) =>
-      deleteCache(`${this.CACHE_KEY_REFRESH}${t.token}`),
-    );
-
     await Promise.all([
       this.refreshRepo.revokeAllByUser(userId),
-      ...deleteCachePromises,
-      // Xóa cache user detail — mật khẩu vừa được đổi
       deleteCache(`users:id:${userId}`),
     ]);
   }
 
-  private async generateAuthResult(
-    user: any,
-    rememberMe: boolean = false,
-  ): Promise<AuthResult> {
+  private toAuthResponse(result: AuthResult): AuthResponseDto {
+    return AuthResponseDto.from(
+      result.user,
+      result.accessToken,
+      result.refreshToken,
+      result.refreshTokenExpiresAt,
+      result.rememberMe,
+    );
+  }
+
+  private async generateAuthResult(user: User, rememberMe = false): Promise<AuthResult> {
     const accessSecret = process.env.JWT_SECRET;
     const refreshSecret = process.env.JWT_REFRESH_SECRET;
-    if (!accessSecret || !refreshSecret)
+    if (!accessSecret || !refreshSecret) {
       throw new AppError("Lỗi cấu hình JWT", 500);
+    }
 
     const userIdStr = user.id.toString();
 
     const accessToken = jwt.sign(
-      { userId: userIdStr, role: user.role , rememberMe},
+      { userId: userIdStr, role: user.role, rememberMe },
       accessSecret,
       { expiresIn: "15m" },
     );
 
     const refreshTokenTTL = rememberMe
-      ? 14 * 24 * 60 * 60 * 1000 // 14 ngày (ms)
-      : 24 * 60 * 60 * 1000; //  1 ngày  (ms)
-
-    // Tính chính xác một lần, dùng lại nhất quán ở cả DB, Redis, và cookie
+      ? 14 * 24 * 60 * 60 * 1000 // 14 ngày
+      : 24 * 60 * 60 * 1000; // 1 ngày
     const refreshTokenExpiresAt = new Date(Date.now() + refreshTokenTTL);
 
-    const refreshToken = jwt.sign({ userId: userIdStr , rememberMe }, refreshSecret, {
+    const refreshToken = jwt.sign({ userId: userIdStr, rememberMe }, refreshSecret, {
       expiresIn: rememberMe ? "14d" : "1d",
     });
 
-    await Promise.all([
-      this.refreshRepo.createOrUpdate({
-        userId: userIdStr,
-        token: refreshToken,
-        expiresAt: refreshTokenExpiresAt,
-      }),
-      setCache(
-        `${this.CACHE_KEY_REFRESH}${refreshToken}`,
-        userIdStr,
-        Math.floor(refreshTokenTTL / 1000), // Redis nhận giây
-      ),
-    ]);
+    await this.refreshRepo.create({
+      userId: userIdStr,
+      token: refreshToken,
+      expiresAt: refreshTokenExpiresAt,
+    });
 
-    return {
-      accessToken,
-      refreshToken,
-      refreshTokenExpiresAt,
-      user,
-      rememberMe ,
-    };
+    return { accessToken, refreshToken, refreshTokenExpiresAt, user, rememberMe };
   }
 }

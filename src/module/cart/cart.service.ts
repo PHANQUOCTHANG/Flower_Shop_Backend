@@ -1,6 +1,6 @@
 import { ICartRepository } from "@/module/cart/cart.repository";
 import { IProductRepository } from "@/module/product/product.repository";
-import { ICampaignRepository } from "@/module/campaign/campaign.repository";
+import { ISalePricingService } from "@/module/campaign/sale-pricing.service";
 import AppError from "@/utils/appError";
 
 import { getCache, setCache, deleteCache } from "@/utils/cache";
@@ -24,40 +24,38 @@ export class CartService implements ICartService {
   constructor(
     private readonly cartRepo: ICartRepository,
     private readonly productRepo: IProductRepository,
-    private readonly campaignRepo: ICampaignRepository,
+    private readonly salePricing: ISalePricingService,
   ) {}
 
-  // Lấy giỏ hàng người dùng
+  // Lấy giỏ hàng người dùng — giá sale ghép sau cache để luôn khớp với trang sản phẩm/checkout
   async getCart(userId: string): Promise<any> {
-    // Kiểm tra cache
     const cacheKey = `${this.CACHE_KEY}:${userId}`;
-    const cachedCart = await getCache<any>(cacheKey);
-    if (cachedCart) return cachedCart;
+    let result = await getCache<any>(cacheKey);
 
-    const cart = await this.cartRepo.findByUserId(userId);
-    const result = !cart ? { items: [], totalAmount: 0 } : cart;
-
-    // Tính giá khuyến mãi nếu có chiến dịch đang active
-    if (result.items && result.items.length > 0) {
-      const CAMPAIGN_CACHE_KEY = `cart:active_campaign`;
-      let activeCampaign = await getCache<any>(CAMPAIGN_CACHE_KEY);
-      if (!activeCampaign) {
-        activeCampaign = await this.campaignRepo.findActiveCampaign();
-        if (activeCampaign) await setCache(CAMPAIGN_CACHE_KEY, activeCampaign, 60); // Cache 60s
-      }
-
-      if (activeCampaign && activeCampaign.items) {
-        for (const item of result.items) {
-          const saleItem = activeCampaign.items.find((i: any) => i.productId === item.product.id);
-          if (saleItem) {
-            item.product.salePrice = Number(saleItem.salePrice);
-          }
-        }
-      }
+    if (!result) {
+      const cart = await this.cartRepo.findByUserId(userId);
+      result = !cart ? { items: [], totalAmount: 0 } : cart;
+      await setCache(cacheKey, result, this.CACHE_TTL);
     }
 
-    // Lưu vào cache (5 phút - giỏ hàng hay thay đổi, cần dữ liệu tương đối mới)
-    await setCache(cacheKey, result, this.CACHE_TTL);
+    if (result.items && result.items.length > 0) {
+      const saleMap = await this.salePricing.getActiveSaleMap();
+      result = {
+        ...result,
+        items: result.items.map((item: any) => {
+          const sale = saleMap.get(item.product.id);
+          const price = Number(item.product.price);
+          return {
+            ...item,
+            product: {
+              ...item.product,
+              price,
+              salePrice: sale && sale.salePrice < price ? sale.salePrice : undefined,
+            },
+          };
+        }),
+      };
+    }
 
     return result;
   }
@@ -68,9 +66,10 @@ export class CartService implements ICartService {
     productId: string,
     quantity: number,
   ): Promise<void> {
-    // Kiểm tra sản phẩm tồn tại
+    // Kiểm tra sản phẩm tồn tại và đang bán
     const product = await this.productRepo.findById(productId);
-    if (!product) throw new AppError("Sản phẩm không tồn tại", 404);
+    if (!product || product.status !== "active") throw new AppError("Sản phẩm không tồn tại hoặc đã ngừng bán", 404);
+    if (quantity > 50) throw new AppError("Số lượng tối đa cho mỗi sản phẩm là 50", 400);
 
     // Lấy hoặc tạo giỏ hàng
     const cart = await this.cartRepo.getOrCreateCart(userId);

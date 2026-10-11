@@ -1,44 +1,77 @@
 import { Router } from "express";
 import * as orderCtrl from "./order.controller";
 import validationMiddleware from "@/middleware/validate.middleware";
-import { CheckoutSchema, UpdateOrderStatusSchema } from "./order.request";
+import {
+  CheckoutSchema,
+  UpdateOrderStatusSchema,
+  CancelOrderSchema,
+  AdminCancelOrderSchema,
+  UpdatePaymentSchema,
+} from "./order.request";
 import { checkoutRateLimiter } from "@/middleware/rateLimiter.middleware";
 import { requireRole } from "@/middleware/auth.middleware";
+import { IdParamSchema } from "@/utils/validation";
 
 const router = Router();
+const STAFF = requireRole("ADMIN", "STAFF");
 
 // [POST] Đặt hàng (CUSTOMER)
-router.post(
-  "/",
-  checkoutRateLimiter,
-  validationMiddleware(CheckoutSchema),
-  orderCtrl.checkout,
-);
+router.post("/", checkoutRateLimiter, validationMiddleware(CheckoutSchema), orderCtrl.checkout);
 
-// [GET] Danh sách đơn hàng (chỉ ADMIN)
-router.get("/", requireRole("ADMIN"), orderCtrl.getAllOrders);
+// [GET] Danh sách đơn hàng (ADMIN/STAFF)
+router.get("/", STAFF, orderCtrl.getAllOrders);
 
 // [GET] Thống kê dashboard (chỉ ADMIN)
 router.get("/dashboard", requireRole("ADMIN"), orderCtrl.getDashboard);
 
-// [GET] Danh sách khách hàng (chỉ ADMIN)
-router.get("/customers/list", requireRole("ADMIN"), orderCtrl.getAllCustomers);
+// [GET] Danh sách khách hàng (ADMIN/STAFF)
+router.get("/customers/list", STAFF, orderCtrl.getAllCustomers);
 
 // [GET] Lịch sử đơn hàng của người dùng đang đăng nhập
 router.get("/me", orderCtrl.getMyOrders);
 
-// [GET] Chi tiết đơn hàng
-router.get("/:id", orderCtrl.getOrderDetail);
+// [GET] Trạng thái gọn (polling trang kết quả)
+router.get("/:id/status", validationMiddleware(IdParamSchema, "params"), orderCtrl.getOrderStatus);
 
-// [PATCH] Cập nhật trạng thái đơn hàng (chỉ ADMIN)
+// [POST] Thanh toán lại đơn online đang chờ
+router.post("/:id/pay", validationMiddleware(IdParamSchema, "params"), orderCtrl.retryPayment);
+
+// [GET] Chi tiết đơn hàng
+router.get("/:id", validationMiddleware(IdParamSchema, "params"), orderCtrl.getOrderDetail);
+
+// [PATCH] Cập nhật trạng thái đơn hàng (ADMIN/STAFF)
 router.patch(
   "/:id",
-  requireRole("ADMIN"),
+  STAFF,
+  validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(UpdateOrderStatusSchema),
   orderCtrl.updateOrderStatus,
 );
 
 // [PATCH] Khách hàng hủy đơn hàng
-router.patch("/:id/cancel", orderCtrl.cancelOrder);
+router.patch(
+  "/:id/cancel",
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(CancelOrderSchema),
+  orderCtrl.cancelOrder,
+);
+
+// [PATCH] Admin/Staff huỷ đơn kèm lý do
+router.patch(
+  "/:id/admin-cancel",
+  STAFF,
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(AdminCancelOrderSchema),
+  orderCtrl.adminCancelOrder,
+);
+
+// [PATCH] Admin ghi nhận thanh toán / hoàn tiền (chỉ ADMIN)
+router.patch(
+  "/:id/payment",
+  requireRole("ADMIN"),
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(UpdatePaymentSchema),
+  orderCtrl.updatePayment,
+);
 
 export default router;

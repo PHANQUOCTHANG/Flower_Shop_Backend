@@ -57,7 +57,12 @@ export const getAdminChatList = asyncHandler(
 export const getChatHistory = asyncHandler(
   async (req: Request, res: Response) => {
     const chatId = req.params.id as string;
-    const result = await chatService.getChatHistory(chatId, req.query);
+    const result = await chatService.getChatHistory(
+      chatId,
+      req.query,
+      getUserId(req),
+      req.user?.role,
+    );
     return res.status(200).json(ApiResponse.paginate(result));
   },
 );

@@ -38,6 +38,7 @@ import {
 } from "@/module/campaign/campaign.repository";
 import { CampaignService, ICampaignService } from "@/module/campaign/campaign.service";
 import { ImageService, IImageService } from "@/module/product/image.service";
+import { ISalePricingService, SalePricingService } from "@/module/campaign/sale-pricing.service";
 import {
   IProductRepository,
   ProductRepository,
@@ -67,11 +68,28 @@ import {
   IWishlistService,
   WishlistService,
 } from "@/module/wishlist/wishlist.service";
+import { VnpayService, IVnpayService } from "@/module/vnpay/vnpay.service";
+import { ZalopayService, IZalopayService } from "@/module/zalopay/zalopay.service";
+import {
+  INotificationService,
+  NotificationService,
+} from "@/module/notification/notification.service";
+
+// Refresh Token (khai báo sớm — UserService cần để thu hồi phiên khi khoá/đổi quyền)
+const refreshTokenRepository: IRefreshTokenRepository =
+  new RefreshTokenRepository(prisma);
 
 // User
-// User
 const userRepository: IUserRepository = new UserRepository(prisma);
-export const userService: IUserService = new UserService(userRepository);
+export const userService: IUserService = new UserService(
+  userRepository,
+  refreshTokenRepository,
+);
+
+// Campaign (khai báo sớm — giá sale dùng ở Product/Cart/Wishlist)
+const campaignRepository: ICampaignRepository = new CampaignRepository(prisma);
+export const campaignService: ICampaignService = new CampaignService(campaignRepository);
+export const salePricingService: ISalePricingService = new SalePricingService(campaignRepository);
 
 // Product
 const productRepository: IProductRepository = new ProductRepository(prisma);
@@ -79,6 +97,7 @@ export const imageService: IImageService = new ImageService();
 export const productService: IProductService = new ProductService(
   productRepository,
   imageService,
+  salePricingService,
 );
 
 // Category
@@ -95,10 +114,6 @@ export const otpService: IOtpService = new OtpService(
   userRepository,
 );
 
-// Refresh Token
-const refreshTokenRepository: IRefreshTokenRepository =
-  new RefreshTokenRepository(prisma);
-
 // Auth
 export const authService: IAuthService = new AuthService(
   userRepository,
@@ -107,16 +122,12 @@ export const authService: IAuthService = new AuthService(
   otpService,
 );
 
-// Campaign
-const campaignRepository: ICampaignRepository = new CampaignRepository(prisma);
-export const campaignService: ICampaignService = new CampaignService(campaignRepository);
-
 // Cart
 const cartRepository: ICartRepository = new CartRepository(prisma);
 export const cartService: ICartService = new CartService(
   cartRepository,
   productRepository,
-  campaignRepository,
+  salePricingService,
 );
 
 // ActivityLog (khai báo trước Order vì OrderService phụ thuộc vào nó)
@@ -128,6 +139,13 @@ export const activityLogService: IActivityLogService = new ActivityLogService(
 );
 
 
+// Thông báo (email qua hàng đợi)
+export const notificationService: INotificationService = new NotificationService(emailService);
+
+// Cổng thanh toán (khai báo trước Order vì OrderService phụ thuộc vào chúng)
+export const vnpayService: IVnpayService = new VnpayService();
+export const zalopayService: IZalopayService = new ZalopayService();
+
 // Order
 const orderRepository: IOrderRepository = new OrderRepository(prisma);
 export const orderService: IOrderService = new OrderService(
@@ -135,8 +153,10 @@ export const orderService: IOrderService = new OrderService(
   cartRepository,
   userRepository,
   activityLogService,
-  emailService,
+  notificationService,
   campaignRepository,
+  vnpayService,
+  zalopayService,
 );
 
 // Chat
@@ -166,10 +186,4 @@ export const wishlistService: IWishlistService = new WishlistService(
   wishlistRepository,
 );
 
-// VNPay
-import { VnpayService, IVnpayService } from "@/module/vnpay/vnpay.service";
-export const vnpayService: IVnpayService = new VnpayService();
 
-// ZaloPay
-import { ZalopayService, IZalopayService } from "@/module/zalopay/zalopay.service";
-export const zalopayService: IZalopayService = new ZalopayService();

@@ -1,24 +1,22 @@
 import crypto from "crypto";
 import AppError from "@/utils/appError";
+import logger from "@/utils/logger";
 
 /**
  * Format ngày → "yyMMdd" theo giờ VN (yêu cầu của ZaloPay cho app_trans_id)
  */
-function formatZalopayTransDate(date: Date): string {
+export function formatZalopayTransDate(date: Date): string {
   const vnDate = new Date(date.getTime() + 7 * 60 * 60 * 1000);
   const pad = (n: number) => n.toString().padStart(2, "0");
-  return (
-    vnDate.getUTCFullYear().toString().slice(2) +
-    pad(vnDate.getUTCMonth() + 1) +
-    pad(vnDate.getUTCDate())
-  );
+  return vnDate.getUTCFullYear().toString().slice(2) + pad(vnDate.getUTCMonth() + 1) + pad(vnDate.getUTCDate());
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface ZalopayPaymentParams {
+  appTransId: string; // txnRef đã sinh sẵn (yyMMdd_xxx, ≤ 40 ký tự)
   orderId: string;
-  amount: number; // VNĐ nguyên (ZaloPay KHÔNG nhân 100 như VNPay)
+  amount: number; // VNĐ nguyên (ZaloPay KHÔNG nhân 100)
   orderInfo: string;
 }
 
@@ -31,20 +29,27 @@ export interface ZalopayCallbackResult {
   isValid: boolean;
   orderId: string;
   appTransId: string;
+  zpTransId: string | null;
   amount: number;
+  raw: unknown;
 }
 
 export interface ZalopayQueryResult {
   isPaid: boolean;
   isProcessing: boolean;
   amount: number;
+  zpTransId: string | null;
+  raw: unknown;
 }
 
 export interface IZalopayService {
+  buildAppTransId(orderCode: string, attempt: number, date?: Date): string;
   createOrder(params: ZalopayPaymentParams): Promise<ZalopayCreateOrderResult>;
   verifyCallback(body: { data?: string; mac?: string }): ZalopayCallbackResult;
-  queryOrderStatus(orderId: string, createdAt: Date): Promise<ZalopayQueryResult>;
+  queryOrderStatus(appTransId: string): Promise<ZalopayQueryResult>;
 }
+
+const FETCH_TIMEOUT_MS = 10_000;
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
@@ -54,9 +59,8 @@ export class ZalopayService implements IZalopayService {
   private readonly key2: string;
   private readonly endpoint: string;
   private readonly queryEndpoint: string;
+  private readonly callbackUrl: string;
   private readonly redirectUrl: string;
-  // app_user cố định — ZaloPay yêu cầu field này nhưng dự án không cần định danh
-  // khách hàng thật với ZaloPay (đã có userId ở tầng Order riêng)
   private readonly appUser = "flowerweb";
 
   constructor() {
@@ -65,42 +69,30 @@ export class ZalopayService implements IZalopayService {
     this.key2 = process.env.ZLP_KEY2 || "";
     this.endpoint = process.env.ZLP_ENDPOINT || "https://sb-openapi.zalopay.vn/v2/create";
     this.queryEndpoint = process.env.ZLP_QUERY_ENDPOINT || "https://sb-openapi.zalopay.vn/v2/query";
+    this.callbackUrl = process.env.ZLP_CALLBACK_URL || "";
     this.redirectUrl = process.env.ZLP_REDIRECT_URL || "http://localhost:3000/order-completed";
 
     if (!this.appId || !this.key1 || !this.key2) {
-      console.warn("[ZalopayService] ZLP_APP_ID/ZLP_KEY1/ZLP_KEY2 chưa được cấu hình!");
+      logger.warn("[ZalopayService] ZLP_APP_ID/ZLP_KEY1/ZLP_KEY2 chưa được cấu hình!");
     }
   }
 
-  /**
-   * Tạo đơn hàng ZaloPay, trả về URL thanh toán (order_url)
-   * Theo tài liệu ZaloPay sandbox v2: https://docs.zalopay.vn/v2/general/overview.html
-   */
-  async createOrder(params: ZalopayPaymentParams): Promise<ZalopayCreateOrderResult> {
-    const { orderId, amount, orderInfo } = params;
+  // app_trans_id phải bắt đầu bằng yyMMdd và duy nhất — ghép mã đơn + lần thử
+  buildAppTransId(orderCode: string, attempt: number, date = new Date()): string {
+    return `${formatZalopayTransDate(date)}_${orderCode}-${attempt}`.slice(0, 40);
+  }
 
-    const now = new Date();
-    const appTransId = this.buildAppTransId(orderId, now);
-    const appTime = now.getTime();
+  async createOrder(params: ZalopayPaymentParams): Promise<ZalopayCreateOrderResult> {
+    const { appTransId, orderId, amount, orderInfo } = params;
+
+    const appTime = Date.now();
     const roundedAmount = Math.round(amount);
     const item = JSON.stringify([]);
-    // embed_data mang theo orderId thật để đọc lại chính xác ở callback,
-    // không cần "giải mã ngược" app_trans_id (tránh sai lệch định dạng UUID).
-    // redirecturl gắn kèm orderId — vì đây chỉ là điều hướng trình duyệt sau khi
-    // thanh toán (không được ZaloPay ký/verify), nên KHÔNG dùng để xác nhận thanh
-    // toán, chỉ giúp trang order-completed biết cần hiển thị đơn nào.
-    const redirectUrlWithOrderId = `${this.redirectUrl}${this.redirectUrl.includes("?") ? "&" : "?"}id=${orderId}`;
+    // embed_data mang orderId để trang kết quả biết hiển thị đơn nào (không dùng để xác nhận tiền)
+    const redirectUrlWithOrderId = `${this.redirectUrl}${this.redirectUrl.includes("?") ? "&" : "?"}id=${orderId}&gateway=zalopay`;
     const embedData = JSON.stringify({ orderId, redirecturl: redirectUrlWithOrderId });
 
-    const signData = [
-      this.appId,
-      appTransId,
-      this.appUser,
-      roundedAmount,
-      appTime,
-      embedData,
-      item,
-    ].join("|");
+    const signData = [this.appId, appTransId, this.appUser, roundedAmount, appTime, embedData, item].join("|");
     const mac = crypto.createHmac("sha256", this.key1).update(signData).digest("hex");
 
     const body = new URLSearchParams({
@@ -114,33 +106,26 @@ export class ZalopayService implements IZalopayService {
       description: orderInfo,
       bank_code: "",
       mac,
+      ...(this.callbackUrl ? { callback_url: this.callbackUrl } : {}),
     });
 
-    const response = await fetch(this.endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body,
-    });
-
-    const result = (await response.json()) as {
+    const result = (await this.post(this.endpoint, body)) as {
       return_code: number;
       return_message: string;
+      sub_return_message?: string;
       order_url?: string;
     };
 
     if (result.return_code !== 1 || !result.order_url) {
-      throw new AppError(`Tạo đơn ZaloPay thất bại: ${result.return_message}`, 502);
+      throw new AppError(`Tạo đơn ZaloPay thất bại: ${result.sub_return_message || result.return_message}`, 502);
     }
 
     return { orderUrl: result.order_url, appTransId };
   }
 
-  /**
-   * Xác minh callback server-to-server từ ZaloPay
-   */
   verifyCallback(body: { data?: string; mac?: string }): ZalopayCallbackResult {
     const { data, mac } = body;
-    const invalid: ZalopayCallbackResult = { isValid: false, orderId: "", appTransId: "", amount: 0 };
+    const invalid: ZalopayCallbackResult = { isValid: false, orderId: "", appTransId: "", zpTransId: null, amount: 0, raw: body };
 
     if (!data || !mac) return invalid;
 
@@ -150,6 +135,7 @@ export class ZalopayService implements IZalopayService {
     try {
       const parsed = JSON.parse(data) as {
         app_trans_id: string;
+        zp_trans_id?: number | string;
         amount: number;
         embed_data?: string;
       };
@@ -159,61 +145,52 @@ export class ZalopayService implements IZalopayService {
         isValid: true,
         orderId: embed.orderId || "",
         appTransId: parsed.app_trans_id,
+        zpTransId: parsed.zp_trans_id != null ? String(parsed.zp_trans_id) : null,
         amount: Number(parsed.amount || 0),
+        raw: parsed,
       };
     } catch {
       return invalid;
     }
   }
 
-  /**
-   * Chủ động hỏi ZaloPay trạng thái giao dịch (dùng làm phương án dự phòng khi
-   * callback chưa tới, hoặc khi test với app demo dùng chung không tự cấu hình
-   * được callback URL trỏ về server của mình).
-   * app_trans_id được tính lại từ orderId + createdAt của đơn hàng — không cần
-   * lưu thêm cột nào trong DB.
-   */
-  async queryOrderStatus(orderId: string, createdAt: Date): Promise<ZalopayQueryResult> {
-    const appTransId = this.buildAppTransId(orderId, createdAt);
+  async queryOrderStatus(appTransId: string): Promise<ZalopayQueryResult> {
     const signData = `${this.appId}|${appTransId}|${this.key1}`;
     const mac = crypto.createHmac("sha256", this.key1).update(signData).digest("hex");
 
-    const body = new URLSearchParams({
-      app_id: this.appId,
-      app_trans_id: appTransId,
-      mac,
-    });
-
-    const response = await fetch(this.queryEndpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body,
-    });
-
-    const result = (await response.json()) as {
+    const body = new URLSearchParams({ app_id: this.appId, app_trans_id: appTransId, mac });
+    const result = (await this.post(this.queryEndpoint, body)) as {
       return_code: number;
       amount?: number;
+      zp_trans_id?: number | string;
     };
 
-    // return_code: 1 = giao dịch thành công, 2 = thất bại, 3 = chưa xác định/đang xử lý
+    // return_code: 1 = thành công, 2 = thất bại, 3 = đang xử lý
     return {
       isPaid: result.return_code === 1,
       isProcessing: result.return_code === 3,
       amount: Number(result.amount || 0),
+      zpTransId: result.zp_trans_id != null ? String(result.zp_trans_id) : null,
+      raw: result,
     };
   }
 
-  /**
-   * app_trans_id phải duy nhất theo ngày với ZaloPay — orderId (UUID) đã là duy nhất
-   * nên ghép trực tiếp (bỏ dấu "-" cho gọn), không cần thêm timestamp.
-   */
-  private buildAppTransId(orderId: string, date: Date): string {
-    return `${formatZalopayTransDate(date)}_${orderId.replace(/-/g, "")}`;
+  private async post(url: string, body: URLSearchParams): Promise<unknown> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body,
+        signal: controller.signal,
+      });
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /**
-   * So sánh 2 chuỗi hash theo constant-time để tránh timing attack
-   */
   private safeCompare(a: string, b: string): boolean {
     const bufA = Buffer.from(a);
     const bufB = Buffer.from(b);

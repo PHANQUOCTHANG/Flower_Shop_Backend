@@ -31,9 +31,10 @@ enum OrderStatus {
 }
 
 enum PaymentStatus {
-  UNPAID   @map("unpaid")
-  PAID     @map("paid")
-  REFUNDED @map("refunded")
+  UNPAID         @map("unpaid")
+  PAID           @map("paid")
+  REFUND_PENDING @map("refund_pending")
+  REFUNDED       @map("refunded")
 }
 
 // --- MODELS ---
@@ -50,6 +51,8 @@ model User {
   avatar        String?      @db.Text
   isActive      Boolean      @default(true) @map("is_active")
   emailVerified Boolean      @default(false) @map("email_verified")
+  blockedAt     DateTime?    @map("blocked_at") @db.Timestamptz
+  blockedReason String?      @map("blocked_reason") @db.Text
 
   lastLogin DateTime? @map("last_login") @db.Timestamptz
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
@@ -96,12 +99,15 @@ model Otp {
   id        String   @id @default(uuid())
   email     String   @db.VarChar(255)
   otpHash   String   @map("otp_hash") @db.Text
+  purpose   String   @default("RESET_PASSWORD") @db.VarChar(30)
+  attempts  Int      @default(0)
   expiresAt DateTime @map("expires_at") @db.Timestamptz
   verified  Boolean  @default(false)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
   @@index([email])
+  @@index([email, purpose])
   @@map("otps")
 }
 
@@ -225,9 +231,16 @@ model CartItem {
 
 model Order {
   id         String      @id @default(uuid())
+  // Mã đơn dễ đọc cho khách/nhân viên, vd FL251011-0001
+  orderCode  String      @unique @map("order_code") @db.VarChar(20)
   userId     String      @map("user_id")
   totalPrice Decimal     @map("total_price") @db.Decimal(12, 2)
   status     OrderStatus @default(PENDING)
+  // Khoá chống đặt trùng do client sinh (double-click, retry mạng)
+  idempotencyKey String? @map("idempotency_key") @db.VarChar(64)
+  paidAt       DateTime? @map("paid_at") @db.Timestamptz
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz
+  cancelReason String?   @map("cancel_reason") @db.Text
 
   name            String?       @map("name") @db.Text
   shippingAddress String?       @map("shipping_address") @db.Text
@@ -239,14 +252,58 @@ model Order {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
-  user  User        @relation(fields: [userId], references: [id])
-  items OrderItem[]
+  user     User                 @relation(fields: [userId], references: [id])
+  items    OrderItem[]
+  payments Payment[]
+  history  OrderStatusHistory[]
 
-  @@index([userId])
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
   @@index([status])
   @@index([paymentStatus])
   @@index([createdAt])
   @@map("orders")
+}
+
+// Mỗi lần khách thử thanh toán (hoặc ghi nhận COD/chuyển khoản) là một bản ghi
+model Payment {
+  id           String    @id @default(uuid())
+  orderId      String    @map("order_id")
+  gateway      String    @db.VarChar(20) // vnpay | zalopay | cod | bank
+  // Mã gửi sang cổng thanh toán — mỗi lần thử một mã riêng (vnp_TxnRef / app_trans_id)
+  txnRef       String    @unique @map("txn_ref") @db.VarChar(64)
+  gatewayTxnNo String?   @map("gateway_txn_no") @db.VarChar(64)
+  amount       Decimal   @db.Decimal(12, 2)
+  status       String    @default("PENDING") @db.VarChar(20) // PENDING|SUCCESS|FAILED|EXPIRED|REFUND_PENDING|REFUNDED
+  rawPayload   Json?     @map("raw_payload")
+  paidAt       DateTime? @map("paid_at") @db.Timestamptz
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([status])
+  @@map("payments")
+}
+
+// Lịch sử chuyển trạng thái đơn — ai đổi, lúc nào, vì sao
+model OrderStatusHistory {
+  id         String   @id @default(uuid())
+  orderId    String   @map("order_id")
+  fromStatus String?  @map("from_status") @db.VarChar(30)
+  toStatus   String   @map("to_status") @db.VarChar(30)
+  actorId    String?  @map("actor_id")
+  actorType  String   @map("actor_type") @db.VarChar(10) // CUSTOMER | ADMIN | SYSTEM
+  reason     String?  @db.Text
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@map("order_status_history")
 }
 
 model OrderItem {
@@ -258,8 +315,15 @@ model OrderItem {
   subtotal  Decimal @db.Decimal(12, 2)
   isReview  Boolean @default(false) @map("is_review")
 
+  // Snapshot thông tin sản phẩm tại thời điểm mua — đổi tên/xoá sản phẩm không làm mất lịch sử đơn
+  productName      String? @map("product_name") @db.VarChar(255)
+  productThumbnail String? @map("product_thumbnail") @db.Text
+  productSku       String? @map("product_sku") @db.VarChar(100)
+  // Suất flash sale đã giữ cho dòng này — hoàn lại khi đơn bị huỷ
+  campaignItemId   String? @map("campaign_item_id")
+
   order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
 
   @@unique([orderId, productId])
   @@index([orderId])
@@ -278,7 +342,7 @@ model Review {
   orderId   String? @map("order_id")
 
   user    User          @relation(fields: [userId], references: [id])
-  product Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  product Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
   media   ReviewMedia[]
 
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz

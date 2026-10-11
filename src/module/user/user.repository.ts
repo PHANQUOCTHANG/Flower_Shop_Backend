@@ -8,8 +8,9 @@ export interface IUserRepository {
   findById(id: string): Promise<User | null>;
   findByEmail(email: string): Promise<User | null>;
   updateById(id: string, data: Prisma.UserUpdateInput): Promise<User | null>;
-  updateByEmail(email: string, data: any): Promise<User>;
+  updateByEmail(email: string, data: Prisma.UserUpdateInput): Promise<User>;
   softDelete(id: string): Promise<void>;
+  countActiveAdmins(): Promise<number>;
 }
 
 export class UserRepository implements IUserRepository {
@@ -33,6 +34,7 @@ export class UserRepository implements IUserRepository {
     // Xây dựng điều kiện tìm kiếm (không phân biệt hoa thường và dấu)
     const where: Prisma.UserWhereInput = {
       deletedAt: null, // Chỉ lấy user chưa bị xóa mềm
+      ...((query as any).role && { role: (query as any).role }),
       ...(query.search && {
         OR: [
           {
@@ -94,10 +96,17 @@ export class UserRepository implements IUserRepository {
   }
 
   // Cập nhật người dùng theo email (dùng cho Reset Password)
-  async updateByEmail(email: string, data: any): Promise<User> {
+  async updateByEmail(email: string, data: Prisma.UserUpdateInput): Promise<User> {
     return this.prisma.user.update({
-      where: { email },
+      where: { email: email.toLowerCase() },
       data,
+    });
+  }
+
+  // Số admin còn hoạt động — dùng để chặn xoá/hạ quyền/khoá admin cuối cùng
+  async countActiveAdmins(): Promise<number> {
+    return this.prisma.user.count({
+      where: { role: "ADMIN", deletedAt: null, blockedAt: null, isActive: true },
     });
   }
 

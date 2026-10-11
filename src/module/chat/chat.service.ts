@@ -18,7 +18,9 @@ export interface IChatService {
     dto: { content?: string; mediaUrl?: string; mediaPublicId?: string; mediaType?: string; mediaName?: string; mediaSize?: number },
   ): Promise<MessageResponseDto>;
   getAdminChatList(query: BaseQuery): Promise<any>;
-  getChatHistory(chatId: string, query: any): Promise<any>;
+  // Ném 404 nếu người gọi không phải chủ hội thoại và không phải ADMIN/STAFF
+  assertChatAccess(chatId: string, userId: string, role?: string): Promise<void>;
+  getChatHistory(chatId: string, query: any, userId: string, role?: string): Promise<any>;
   getMyChat(userId: string): Promise<ChatResponseDto>;
   markAsRead(chatId: string): Promise<void>;
   userSendMessageToAI(
@@ -135,9 +137,19 @@ export class ChatService implements IChatService {
     return response;
   }
 
+  async assertChatAccess(chatId: string, userId: string, role?: string): Promise<void> {
+    const chat = await this.chatRepo.findById(chatId);
+    const isStaff = role === "ADMIN" || role === "STAFF";
+    // Trả 404 (không phải 403) để không tiết lộ sự tồn tại của hội thoại người khác
+    if (!chat || (chat.userId !== userId && !isStaff)) {
+      throw new AppError("Cuộc hội thoại không tồn tại", 404);
+    }
+  }
+
   // Không cache getChatHistory — đây là realtime chat, mỗi lần gửi tin cache sẽ bị xóa ngay,
   // hit rate gần = 0% với active chat. Load history lần đầu query thẳng DB là đúng hướng.
-  async getChatHistory(chatId: string, query: any) {
+  async getChatHistory(chatId: string, query: any, userId: string, role?: string) {
+    await this.assertChatAccess(chatId, userId, role);
     const result = await this.chatRepo.getMessages(chatId, query);
     return {
       ...result,

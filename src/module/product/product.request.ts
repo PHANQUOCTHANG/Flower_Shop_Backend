@@ -10,63 +10,92 @@ const productImageSchema = z.object({
   sortOrder: z.number().int().default(0),
 });
 
-// Schema cơ bản sản phẩm
-const productBase = z.object({
+// Chuỗi rỗng từ FormData → null (cho phép admin xoá trống giá so sánh, SKU, mô tả)
+const emptyToNull = (val: unknown) => (val === "" ? null : val);
+
+// Chuẩn hoá mảng id từ FormData (một giá trị → mảng, bỏ chuỗi rỗng)
+const toIdArray = (val: unknown) => {
+  if (val == null || val === "") return [];
+  const arr = Array.isArray(val) ? val : [val];
+  return arr.filter((v) => typeof v === "string" && v.length > 0);
+};
+
+// "true"/"1" → true, còn lại false (z.coerce.boolean biến "false" thành true)
+const formBoolean = z.preprocess(
+  (val) => val === true || val === "true" || val === "1",
+  z.boolean(),
+);
+
+// Các trường cơ bản — KHÔNG có .default() để schema update không ghi đè
+// giá trị client không gửi (lỗi 0.18: PATCH thiếu status → sản phẩm tự publish).
+const productFields = {
   name: z
     .string()
     .trim()
     .min(2, "Tên tối thiểu 2 ký tự")
     .max(255, "Tên tối đa 255 ký tự"),
-  shortDescription: z.string().max(500).nullable().optional(),
-  description: z.string().nullable().optional(),
-  // FormData truyền số dưới dạng chuỗi, nên cần coerce
-  price: z.coerce.number().min(0, "Giá không được âm"),
-  comparePrice: z.coerce
-    .number()
-    .min(0, "Giá so sánh không được âm")
-    .nullable()
-    .optional(),
-  sku: z.string().max(100).nullable().optional(),
-  thumbnailUrl: z.string().url().nullable().optional(),
-  thumbnailPublicId: z.string().max(255).nullable().optional(),
-  thumbnailWidth: z.number().int().nullable().optional(),
-  thumbnailHeight: z.number().int().nullable().optional(),
-  status: z.enum(["active", "hidden", "draft"]).default("active"),
-  // Chuẩn hóa categoryIds về mảng
-  categoryIds: z
-    .preprocess(
-      (val) => (val == null ? [] : Array.isArray(val) ? val : [val]),
-      z.array(z.string()),
-    )
-    .optional(),
-  // Hình ảnh ghi nhận tự động bởi controller sau upload
-  images: z.array(productImageSchema).optional(),
-});
+  shortDescription: z.preprocess(emptyToNull, z.string().max(500).nullable()),
+  description: z.preprocess(emptyToNull, z.string().max(20_000, "Mô tả quá dài").nullable()),
+  price: z.coerce.number().positive("Giá phải lớn hơn 0"),
+  comparePrice: z.preprocess(
+    emptyToNull,
+    z.coerce.number().positive("Giá so sánh phải lớn hơn 0").nullable(),
+  ),
+  sku: z.preprocess(emptyToNull, z.string().trim().max(100).nullable()),
+  thumbnailUrl: z.string().url().nullable(),
+  thumbnailPublicId: z.string().max(255).nullable(),
+  thumbnailWidth: z.number().int().nullable(),
+  thumbnailHeight: z.number().int().nullable(),
+  status: z.enum(["active", "hidden", "draft"]),
+  categoryIds: z.preprocess(toIdArray, z.array(z.string().uuid("ID danh mục không hợp lệ"))),
+  images: z.array(productImageSchema),
+  metaTitle: z.preprocess(emptyToNull, z.string().max(255).nullable()),
+  metaDescription: z.preprocess(emptyToNull, z.string().max(500).nullable()),
+};
 
-export const CreateProductSchema = productBase;
+// Giá so sánh (giá gốc trước giảm) phải lớn hơn giá bán
+const comparePriceRule = (data: { price?: number; comparePrice?: number | null }) =>
+  data.comparePrice == null || data.price == null || data.comparePrice > data.price;
 
-export const UpdateProductSchema = productBase.partial().extend({
-  thumbnailEmpty: z.coerce.boolean().optional(),
-  deletedImageIds: z
-    .preprocess(
-      (val) => (val == null ? [] : Array.isArray(val) ? val : [val]),
-      z.array(z.string()),
-    )
-    .optional(),
-  // Thứ tự cuối cùng của toàn bộ ảnh gallery (cũ lẫn mới) sau khi admin kéo-thả
-  // sắp xếp. Mỗi phần tử là id thật của ProductImage (ảnh cũ giữ lại) hoặc
-  // "new:<index>" — index tính theo thứ tự file trong field "images" của
-  // multipart form (ảnh mới upload). Token nào không xác định được sẽ bị bỏ
-  // qua; ảnh nào không có token nào ứng với nó sẽ tự nối vào cuối.
-  imageOrder: z
-    .preprocess(
-      (val) => (val == null ? [] : Array.isArray(val) ? val : [val]),
-      z.array(z.string()),
-    )
-    .optional(),
-  // Token (cùng định dạng với imageOrder) của ảnh được chọn làm ảnh đại diện.
-  primaryImageId: z.string().nullable().optional(),
-});
+export const CreateProductSchema = z
+  .object({
+    name: productFields.name,
+    shortDescription: productFields.shortDescription.optional(),
+    description: productFields.description.optional(),
+    price: productFields.price,
+    comparePrice: productFields.comparePrice.optional(),
+    sku: productFields.sku.optional(),
+    thumbnailUrl: productFields.thumbnailUrl.optional(),
+    thumbnailPublicId: productFields.thumbnailPublicId.optional(),
+    thumbnailWidth: productFields.thumbnailWidth.optional(),
+    thumbnailHeight: productFields.thumbnailHeight.optional(),
+    status: productFields.status.default("active"),
+    categoryIds: productFields.categoryIds.optional(),
+    images: productFields.images.optional(),
+    metaTitle: productFields.metaTitle.optional(),
+    metaDescription: productFields.metaDescription.optional(),
+  })
+  .refine(comparePriceRule, {
+    message: "Giá so sánh phải lớn hơn giá bán",
+    path: ["comparePrice"],
+  });
+
+export const UpdateProductSchema = z
+  .object({
+    ...productFields,
+    thumbnailEmpty: formBoolean,
+    deletedImageIds: z.preprocess(toIdArray, z.array(z.string())),
+    // Thứ tự cuối cùng của toàn bộ ảnh gallery (cũ lẫn mới) sau khi admin kéo-thả
+    // sắp xếp. Mỗi phần tử là id thật của ProductImage (ảnh cũ giữ lại) hoặc
+    // "new:<index>" — index tính theo thứ tự file trong field "images".
+    imageOrder: z.preprocess(toIdArray, z.array(z.string())),
+    primaryImageId: z.string().nullable(),
+  })
+  .partial()
+  .refine(comparePriceRule, {
+    message: "Giá so sánh phải lớn hơn giá bán",
+    path: ["comparePrice"],
+  });
 
 export const ProductIdParamSchema = z.object({
   id: z.string().uuid("ID sản phẩm phải là UUID hợp lệ"),

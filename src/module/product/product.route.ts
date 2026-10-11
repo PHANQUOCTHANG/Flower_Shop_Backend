@@ -2,7 +2,7 @@ import { Router } from "express";
 import * as productCtrl from "./product.controller";
 import validationMiddleware from "@/middleware/validate.middleware";
 import { uploadProductImages } from "@/middleware/upload.middleware";
-import { requireAuth, requireRole } from "@/middleware/auth.middleware";
+import { requireAuth, requireRole, optionalAuth } from "@/middleware/auth.middleware";
 import {
   CreateProductSchema,
   UpdateProductSchema,
@@ -14,7 +14,7 @@ const router = Router();
 // GET danh sách & POST tạo sản phẩm
 router
   .route("/")
-  .get(productCtrl.getProducts)
+  .get(optionalAuth, productCtrl.getProducts)
   .post(
     requireAuth,
     requireRole("ADMIN"),
@@ -24,7 +24,7 @@ router
   );
 
 // GET sản phẩm theo slug
-router.route("/slug/:slug").get(productCtrl.getProductBySlug);
+router.route("/slug/:slug").get(optionalAuth, productCtrl.getProductBySlug);
 
 // GET sản phẩm nhóm theo danh mục
 router.route("/grouped-by-category").get(productCtrl.getProductsGroupedByCategory);
@@ -54,6 +54,8 @@ router.route("/:id/restore").patch(
 router
   .route("/:id")
   .get(
+    requireAuth,
+    requireRole("ADMIN", "STAFF"),
     validationMiddleware(ProductIdParamSchema, "params"),
     productCtrl.getProduct,
   )

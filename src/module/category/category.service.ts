@@ -113,23 +113,41 @@ export class CategoryService implements ICategoryService {
       throw new AppError("Danh mục không tồn tại", 404);
     }
 
-    const updateData: any = { ...dto };
+    const { thumbnailEmpty: _thumbnailEmpty, ...fields } = dto as any;
+    const updateData: any = { ...fields };
 
     // Cập nhật slug nếu tên danh mục thay đổi
-    if (dto.name) {
-      updateData.slug = slugify(dto.name, { lower: true, strict: true });
+    if (dto.name && dto.name !== exists.name) {
+      const newSlug = slugify(dto.name, { lower: true, strict: true });
+      const clash = await this.categoryRepo.findBySlug(newSlug);
+      if (clash && clash.id !== id) {
+        throw new AppError("Danh mục này đã tồn tại", 409);
+      }
+      updateData.slug = newSlug;
     }
 
-    // Kiểm tra logic khi cập nhật parent
-    if (dto.parentId) {
-      if (dto.parentId === id) {
-        throw new AppError(
-          "Không thể chọn chính nó làm danh mục trực thuộc",
-          400,
-        );
-      }
-      updateData.parent = { connect: { id: dto.parentId } };
+    // Kiểm tra logic khi cập nhật parent (null = chuyển về gốc)
+    if (dto.parentId !== undefined) {
       delete updateData.parentId;
+      if (dto.parentId === null) {
+        updateData.parent = { disconnect: true };
+      } else {
+        if (dto.parentId === id) {
+          throw new AppError("Không thể chọn chính nó làm danh mục trực thuộc", 400);
+        }
+        // Chặn vòng lặp: danh mục cha mới không được là con/cháu của chính nó
+        let cursor: string | null = dto.parentId;
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          if (cursor === id) {
+            throw new AppError("Không thể chọn danh mục con làm danh mục cha", 400);
+          }
+          const parent = await this.categoryRepo.findById(cursor);
+          cursor = parent?.parentId ?? null;
+        }
+        updateData.parent = { connect: { id: dto.parentId } };
+      }
     }
 
     const updated = await this.categoryRepo.updateById(id, updateData);
