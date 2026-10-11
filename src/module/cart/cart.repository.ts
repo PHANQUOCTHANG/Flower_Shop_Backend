@@ -33,6 +33,8 @@ export class CartRepository implements ICartRepository {
                 sku: true,
                 status: true,
                 deletedAt: true,
+                isAvailable: true,
+                stockQuantity: true,
               },
             },
           },

@@ -1,120 +1,64 @@
 import AppError from "@/utils/appError";
-import { IReviewRepository } from "./review.repository";
-import { IOrderService } from "../order/order.service";
+import { IReviewRepository, ReviewListQuery, ReviewMediaInput } from "./review.repository";
+import { IReviewImageService } from "./review.image.service";
 import { CreateReviewDto } from "./review.request";
 import { ReviewResponseDto } from "./review.response";
-import {
-  getCache,
-  setCache,
-  deleteCacheByPattern,
-} from "@/utils/cache";
-
-// Extend DTO với media — do controller inject sau khi multer upload xong
-interface ReviewMediaItem {
-  url: string;
-  publicId: string;
-  type: "image" | "video";
-}
+import { getCache, setCache, deleteCacheByPattern } from "@/utils/cache";
+import { OrderStatus } from "@prisma/client";
+import logger from "@/utils/logger";
 
 interface CreateReviewInput extends CreateReviewDto {
-  media?: ReviewMediaItem[];
+  media?: ReviewMediaInput[];
 }
 
 export interface IReviewService {
-  createReview(
-    userId: string,
-    input: CreateReviewInput,
-  ): Promise<ReviewResponseDto>;
-  getProductReviews(
-    productId: string,
-    query: Record<string, unknown>,
-  ): Promise<any>;
-  getProductReviewsBySlug(
-    slug: string,
-    query: Record<string, unknown>,
-  ): Promise<any>;
-  deleteReview(
-    userId: string,
-    reviewId: string,
-    userRole: string,
-  ): Promise<void>;
+  createReview(userId: string, input: CreateReviewInput): Promise<ReviewResponseDto>;
+  getProductReviews(productId: string, query: Record<string, unknown>): Promise<any>;
+  getProductReviewsBySlug(slug: string, query: Record<string, unknown>): Promise<any>;
+  getPendingForUser(userId: string): Promise<any[]>;
+  deleteReview(userId: string, reviewId: string, userRole: string): Promise<void>;
+  // Quản trị
+  listAdmin(query: ReviewListQuery): Promise<any>;
+  setVisibility(reviewId: string, isVisible: boolean): Promise<ReviewResponseDto>;
+  reply(reviewId: string, reply: string, actorId: string): Promise<ReviewResponseDto>;
 }
 
 export class ReviewService implements IReviewService {
   private readonly CACHE_KEY = "reviews";
-  private readonly CACHE_TTL = 180; // 3 phút — review có thể cập nhật rating
+  private readonly CACHE_TTL = 180;
 
   constructor(
     private readonly reviewRepo: IReviewRepository,
-    private readonly orderService: IOrderService,
+    private readonly reviewImages: IReviewImageService,
   ) {}
 
-  // [POST] Tạo đánh giá — nhận cả file media đã được upload qua multer
-  async createReview(
-    userId: string,
-    input: CreateReviewInput,
-  ): Promise<ReviewResponseDto> {
-    // Kiểm tra điều kiện mua hàng
-    const hasPurchased = await this.reviewRepo.checkUserPurchased(
-      userId,
-      input.productId,
-    );
-    if (!hasPurchased) {
-      throw new AppError(
-        "Bạn cần hoàn tất mua sản phẩm này để có thể đánh giá",
-        403,
-      );
+  async createReview(userId: string, input: CreateReviewInput): Promise<ReviewResponseDto> {
+    const item = await this.reviewRepo.findReviewableOrderItem(input.orderItemId, userId);
+    if (!item) throw new AppError("Không tìm thấy sản phẩm trong đơn hàng của bạn", 404);
+    if (item.orderStatus !== OrderStatus.COMPLETED) {
+      throw new AppError("Chỉ đánh giá được sau khi đơn hàng đã giao thành công", 403);
     }
 
-    // Kiểm tra đã review sản phẩm này chưa — ngăn duplicate review
-    const alreadyReviewed = await this.reviewRepo.checkUserAlreadyReviewed(
-      userId,
-      input.productId,
-    );
-    if (alreadyReviewed) {
-      throw new AppError(
-        "Bạn đã đánh giá sản phẩm này rồi. Xóa đánh giá cũ nếu muốn đánh giá lại.",
-        409,
-      );
+    let review;
+    try {
+      review = await this.reviewRepo.create(userId, {
+        orderItemId: item.id,
+        orderId: item.orderId,
+        productId: item.productId,
+        rating: input.rating,
+        content: input.content,
+        media: input.media,
+      });
+    } catch (error: any) {
+      // orderItemId unique → dòng đơn này đã được đánh giá
+      if (error?.code === "P2002") throw new AppError("Bạn đã đánh giá sản phẩm này trong đơn hàng này rồi", 409);
+      throw error;
     }
 
-    // SECURITY: orderId do client gửi lên — phải xác thực nó thực sự thuộc về
-    // user này và có chứa đúng sản phẩm đang review, tránh IDOR (đánh dấu isReview
-    // trên OrderItem của người khác bằng cách đoán/gửi orderId tuỳ ý).
-    if (input.orderId) {
-      // findById ném lỗi 404 nếu order không tồn tại hoặc không thuộc về userId
-      const order = await this.orderService.findById(input.orderId, userId);
-      const belongsToOrder = order.items.some(
-        (item) => item.productId === input.productId,
-      );
-      if (!belongsToOrder) {
-        throw new AppError("Đơn hàng không chứa sản phẩm này", 400);
-      }
-    }
-
-    // Lưu Review (Prisma nested write tạo media cùng lúc)
-    const review = await this.reviewRepo.create(userId, input);
-
-    // Cập nhật trạng thái đã đánh giá của OrderItem (nếu có orderId)
-    // Cache của order detail và list sẽ được xử lý trong hàm updateOrderItemReviewStatus
-    if (review.orderId) {
-      await this.orderService.updateOrderItemReviewStatus(
-        review.orderId,
-        review.productId,
-        true,
-      );
-    }
-
-    // Invalidate Cache — xóa cache sản phẩm (rating thay đổi) và cache review của sản phẩm này
-    await Promise.all([
-      deleteCacheByPattern(`products:*`),
-      deleteCacheByPattern(`${this.CACHE_KEY}:product:${input.productId}:*`),
-    ]);
-
+    await this.invalidate(item.productId);
     return ReviewResponseDto.from(review);
   }
 
-  // [GET] Lấy danh sách đánh giá theo productId
   async getProductReviews(productId: string, query: Record<string, unknown>) {
     const cacheKey = `${this.CACHE_KEY}:product:${productId}:${JSON.stringify(query)}`;
     const cached = await getCache<any>(cacheKey);
@@ -122,12 +66,10 @@ export class ReviewService implements IReviewService {
 
     const result = await this.reviewRepo.findByProductId(productId, query);
     const response = { ...result, data: ReviewResponseDto.fromList(result.data) };
-
     await setCache(cacheKey, response, this.CACHE_TTL);
     return response;
   }
 
-  // [GET] Lấy danh sách đánh giá theo slug sản phẩm (dùng cho trang chi tiết)
   async getProductReviewsBySlug(slug: string, query: Record<string, unknown>) {
     const cacheKey = `${this.CACHE_KEY}:slug:${slug}:${JSON.stringify(query)}`;
     const cached = await getCache<any>(cacheKey);
@@ -135,35 +77,69 @@ export class ReviewService implements IReviewService {
 
     const result = await this.reviewRepo.findByProductSlug(slug, query);
     const response = { ...result, data: ReviewResponseDto.fromList(result.data) };
-
     await setCache(cacheKey, response, this.CACHE_TTL);
     return response;
   }
 
-  // [DELETE] Xóa đánh giá (Người dùng tự xóa hoặc Admin xóa)
-  async deleteReview(
-    userId: string,
-    reviewId: string,
-    userRole: string,
-  ): Promise<void> {
+  async getPendingForUser(userId: string) {
+    const items = await this.reviewRepo.findPendingForUser(userId);
+    return items.map((i: any) => ({
+      orderItemId: i.id,
+      orderId: i.orderId,
+      orderCode: i.order?.orderCode,
+      completedAt: i.order?.updatedAt ? new Date(i.order.updatedAt).toISOString() : null,
+      productId: i.productId,
+      productName: i.productName || i.product?.name || "Sản phẩm",
+      productSlug: i.product?.slug ?? "",
+      thumbnail: i.productThumbnail || i.product?.thumbnailUrl || null,
+      quantity: i.quantity,
+    }));
+  }
+
+  async deleteReview(userId: string, reviewId: string, userRole: string): Promise<void> {
     const review = await this.reviewRepo.findById(reviewId);
-
-    if (!review) {
-      throw new AppError("Đánh giá không tồn tại", 404);
-    }
-
-    // Chỉ chủ nhân review hoặc ADMIN/STAFF mới có quyền xóa
+    if (!review) throw new AppError("Đánh giá không tồn tại", 404);
     if (review.userId !== userId && userRole === "CUSTOMER") {
       throw new AppError("Bạn không có quyền xóa đánh giá này", 403);
     }
 
     await this.reviewRepo.softDelete(reviewId);
 
-    // Xóa cache sản phẩm (rating thay đổi) và cache review liên quan
+    // Xoá media trên Cloudinary (không chặn luồng nếu lỗi)
+    const publicIds = (review.media ?? []).map((m: any) => m.publicId).filter(Boolean);
+    if (publicIds.length > 0) {
+      this.reviewImages.deleteMultiple(publicIds).catch((e) => logger.warn(`[Review] Không xoá được media: ${e.message}`));
+    }
+
+    await this.invalidate(review.productId);
+  }
+
+  async listAdmin(query: ReviewListQuery) {
+    const result = await this.reviewRepo.listAdmin(query);
+    return { ...result, data: ReviewResponseDto.fromList(result.data, { admin: true }) };
+  }
+
+  async setVisibility(reviewId: string, isVisible: boolean): Promise<ReviewResponseDto> {
+    const review = await this.reviewRepo.findById(reviewId);
+    if (!review) throw new AppError("Đánh giá không tồn tại", 404);
+    const updated = await this.reviewRepo.setVisibility(reviewId, isVisible);
+    await this.invalidate(review.productId);
+    return ReviewResponseDto.from(updated, { admin: true });
+  }
+
+  async reply(reviewId: string, reply: string, actorId: string): Promise<ReviewResponseDto> {
+    const review = await this.reviewRepo.findById(reviewId);
+    if (!review) throw new AppError("Đánh giá không tồn tại", 404);
+    const updated = await this.reviewRepo.reply(reviewId, reply.trim() || null, actorId);
+    await this.invalidate(review.productId);
+    return ReviewResponseDto.from(updated, { admin: true });
+  }
+
+  private async invalidate(productId: string) {
     await Promise.all([
-      deleteCacheByPattern(`products:*`),
-      deleteCacheByPattern(`${this.CACHE_KEY}:product:${review.productId}:*`),
+      deleteCacheByPattern("products:*"),
+      deleteCacheByPattern(`${this.CACHE_KEY}:product:${productId}:*`),
+      deleteCacheByPattern(`${this.CACHE_KEY}:slug:*`),
     ]);
   }
 }
-

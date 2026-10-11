@@ -1,4 +1,4 @@
-import { rateLimit, Options } from "express-rate-limit";
+import { rateLimit, ipKeyGenerator, Options } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import type { Request, Response } from "express";
 import redisClient from "@/config/redis";
@@ -20,7 +20,8 @@ const makeRedisStore = (prefix: string) => {
   }
 };
 
-const ipOf = (req: Request): string => req.ip || "unknown";
+// ipKeyGenerator gộp IPv6 theo /56 để một khách không có vô hạn địa chỉ (yêu cầu của express-rate-limit)
+const ipOf = (req: Request): string => (req.ip ? ipKeyGenerator(req.ip) : "unknown");
 const emailOf = (req: Request): string => String(req.body?.email ?? "").trim().toLowerCase();
 const userOf = (req: Request): string => req.user?.userId ?? ipOf(req);
 

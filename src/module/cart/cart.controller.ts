@@ -29,6 +29,16 @@ export const addToCart = asyncHandler(async (req: Request, res: Response) => {
     .json(ApiResponse.success(null, "Đã thêm sản phẩm vào giỏ hàng"));
 });
 
+// [POST] /api/v1/cart/merge - Gộp giỏ khách vãng lai vào giỏ tài khoản
+export const mergeCart = asyncHandler(async (req: Request, res: Response) => {
+  const userId = getUserId(req);
+  const result = await cartService.mergeCart(userId, req.body.items);
+  const cart = await cartService.getCart(userId);
+  return res
+    .status(200)
+    .json(ApiResponse.success({ ...result, cart: new CartResponse(cart) }, "Đã gộp giỏ hàng"));
+});
+
 // [PATCH] /api/v1/carts/update - Cập nhật số lượng sản phẩm
 export const updateCartQuantity = asyncHandler(
   async (req: Request, res: Response) => {

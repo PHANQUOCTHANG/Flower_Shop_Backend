@@ -15,6 +15,10 @@ import vnpayRoute from "@/module/vnpay/vnpay.route";
 import zalopayRoute from "@/module/zalopay/zalopay.route";
 import campaignRoute from "@/module/campaign/campaign.route";
 import wishlistRoute from "@/module/wishlist/wishlist.route";
+import deliveryRoute from "@/module/delivery/delivery.route";
+import shippingRoute from "@/module/shipping/shipping.route";
+import locationRoute from "@/module/location/location.route";
+import couponRoute from "@/module/coupon/coupon.route";
 
 
 const clientRoute = (app: Application) => {
@@ -34,6 +38,11 @@ const clientRoute = (app: Application) => {
   app.use(path + "/zalopay", zalopayRoute); // Không cần auth — ZaloPay gọi trực tiếp
   app.use(path + "/wishlist", requireAuth, wishlistRoute);
   app.use(path + "/campaigns", campaignRoute);
+  // GĐ3
+  app.use(path + "/delivery", deliveryRoute);
+  app.use(path + "/shipping", shippingRoute);
+  app.use(path + "/locations", locationRoute);
+  app.use(path + "/coupons", couponRoute);
 };
 
 export default clientRoute;

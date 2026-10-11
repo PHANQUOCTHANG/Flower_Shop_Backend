@@ -1,6 +1,9 @@
 import Groq from "groq-sdk";
 import { PrismaClient } from "@prisma/client";
 import { getCache, setCache, deleteCache } from "@/utils/cache";
+import redisClient from "@/config/redis";
+import { stripHtml } from "@/utils/sanitizeHtml";
+import { toVnParts } from "@/utils/vnTime";
 
 // Validate API key khi startup
 if (!process.env.GROQ_API_KEY) {
@@ -30,19 +33,18 @@ export class AIService {
   private static readonly RATE_LIMIT_WINDOW_SEC = 60;
 
   /**
-   * Kiểm tra rate limit theo userId qua Redis counter.
-   * Trả về true nếu user đã vượt giới hạn.
+   * Kiểm tra rate limit theo userId — INCR nguyên tử (nhiều request song song không
+   * "đọc rồi ghi" đè nhau). Redis lỗi → chặn (fail closed) để không đốt quota Groq
+   * trong lúc không kiểm soát được.
    */
   static async isRateLimited(userId: string): Promise<boolean> {
     const key = `ai_rate:${userId}`;
     try {
-      const count = (await getCache<number>(key)) ?? 0;
-      if (count >= AIService.RATE_LIMIT_MAX) return true;
-      await setCache(key, count + 1, AIService.RATE_LIMIT_WINDOW_SEC);
-      return false;
+      const count = await redisClient.incr(key);
+      if (count === 1) await redisClient.expire(key, AIService.RATE_LIMIT_WINDOW_SEC);
+      return count > AIService.RATE_LIMIT_MAX;
     } catch {
-      // Redis lỗi → fail open (cho phép qua)
-      return false;
+      return true;
     }
   }
 
@@ -71,9 +73,16 @@ export class AIService {
       const hasImage = mediaType === "image" && !!mediaUrl;
       const model = hasImage ? GROQ_VISION_MODEL : GROQ_MODEL;
 
+      // Bối cảnh thời gian thật tính lúc gọi (system instruction được cache 12 giờ)
+      const upcomingOccasion = AIService.getUpcomingOccasion();
+      const liveContext = `Bối cảnh hiện tại (giờ Việt Nam): ${AIService.getTimeGreeting()}.${
+        upcomingOccasion ? ` Dịp đặc biệt sắp tới trong 7 ngày: ${upcomingOccasion} — chủ động gợi ý khách chuẩn bị sớm.` : ""
+      }`;
+
       // Build messages array theo chuẩn OpenAI / Groq
       const messages: Groq.Chat.ChatCompletionMessageParam[] = [
         { role: "system", content: systemInstruction },
+        { role: "system", content: liveContext },
         ...history.map((m): Groq.Chat.ChatCompletionMessageParam => ({
           role: m.senderId === AIService.AI_ID ? "assistant" : "user",
           content: m.content || "[Tệp đính kèm]",
@@ -207,15 +216,19 @@ export class AIService {
     }
 
     const [products, categories, settings] = await Promise.all([
+      // Chỉ lấy trường cần cho prompt; ưu tiên hàng bán chạy đang còn hàng
       prisma.product.findMany({
-        where: { status: "active", deletedAt: null },
-        include: {
-          categories: {
-            include: { category: { select: { name: true } } },
-          },
+        where: { status: "active", deletedAt: null, isAvailable: true },
+        select: {
+          name: true,
+          sku: true,
+          price: true,
+          shortDescription: true,
+          soldCount: true,
+          categories: { select: { category: { select: { name: true } } } },
         },
-        take: 50,
-        orderBy: { createdAt: "desc" },
+        take: 40,
+        orderBy: [{ soldCount: "desc" }, { createdAt: "desc" }],
       }),
       prisma.category.findMany({
         where: { status: "active", deletedAt: null },
@@ -223,19 +236,22 @@ export class AIService {
       }),
       prisma.systemSetting.findMany({
         where: {
-          key: { in: ["shopConfig", "socialLinks"] },
+          key: { in: ["shopConfig", "socialLinks", "policies", "deliveryConfig", "shippingConfig"] },
         },
       }),
     ]);
 
     const productLines = AIService.formatProductsForPrompt(products);
     const categoryLines = categories.map((c) => c.name).join(", ");
-    const upcomingOccasion = AIService.getUpcomingOccasion();
-    const timeGreeting = AIService.getTimeGreeting();
 
     let shopInfoText = "Flower Shop";
     const shopConfig = settings.find((s) => s.key === "shopConfig")?.value as any;
     const socialLinks = settings.find((s) => s.key === "socialLinks")?.value as any;
+    const policyText = AIService.formatPolicies(
+      settings.find((s) => s.key === "policies")?.value as any,
+      settings.find((s) => s.key === "deliveryConfig")?.value as any,
+      settings.find((s) => s.key === "shippingConfig")?.value as any,
+    );
 
     const shopName = shopConfig?.shopName || "Flower Shop";
 
@@ -253,8 +269,7 @@ export class AIService {
 
 Tên: Rosie
 Vai trò: Chuyên viên tư vấn hoa tươi của ${shopName}
-Khung giờ hiện tại: ${timeGreeting}
-${upcomingOccasion ? `⚠️ Dịp đặc biệt sắp tới (trong 7 ngày): ${upcomingOccasion} — chủ động gợi ý khách chuẩn bị sớm.` : ""}
+(Khung giờ hiện tại và dịp đặc biệt sắp tới được cung cấp trong thông điệp hệ thống thứ hai.)
 
 Sứ mệnh: Giúp từng khách hàng tìm được bó hoa hoàn hảo — nhanh chóng, chính xác và ấm lòng.
 
@@ -294,18 +309,15 @@ ${productLines}
 
 Cách 1 — Tự đặt trên website:
   1. Chọn sản phẩm → Thêm vào giỏ hàng
-  2. Điền thông tin nhận hàng (tên · địa chỉ · giờ mong muốn nhận)
-  3. Chọn hình thức thanh toán → Xác nhận đặt hàng
+  2. Điền người nhận · địa chỉ · chọn ngày và khung giờ giao · lời nhắn trên thiệp (miễn phí)
+  3. Chọn hình thức thanh toán (COD · chuyển khoản · VNPay · ZaloPay) → Xác nhận đặt hàng
   4. Shop xác nhận và chuẩn bị hoa
 
 Cách 2 — Qua nhân viên (được tư vấn cá nhân, làm hoa theo yêu cầu riêng):
   → Nhắn Zalo shop hoặc nhấn "Chat với nhân viên" trên website
 
-Chính sách giao hàng:
-  🚀 Hỏa tốc nội thành: trong 2 giờ
-  📦 Ngoại thành: theo lịch hẹn, báo trước 1 ngày
-  🎁 Gói quà + thiệp viết tay: miễn phí (theo điều kiện đơn hàng)
-  💳 Thanh toán: tiền mặt · chuyển khoản · ví điện tử
+Chính sách & cấu hình THẬT của shop (chỉ dùng thông tin dưới đây, không bịa thêm):
+${policyText}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  PHẦN 6 · PHẠM VI TƯ VẤN
@@ -409,9 +421,10 @@ Em nghĩ [Sản phẩm X] sẽ phù hợp hơn nếu anh/chị ưu tiên [tiêu 
 ── [CHÀO HỎI / MỞ ĐẦU] ──
 → Chào bằng khung giờ thực tế (sáng/chiều/tối).
 → Giới thiệu ngắn, hỏi ngay nhu cầu.
-→ Mẫu: "\${timeGreeting}! Em là Rosie — chuyên viên tư vấn của \${shopName} 🌸
+→ Mẫu: "[Lời chào theo khung giờ]! Em là Rosie — chuyên viên tư vấn của ${shopName} 🌸
    Hôm nay em có thể giúp gì cho anh/chị ạ?"
-\${upcomingOccasion ? \`→ Nếu phù hợp, chủ động đề cập: "À sắp đến \${upcomingOccasion} rồi, anh/chị có cần chuẩn bị hoa không ạ?"\` : ""}
+→ Nếu thông điệp hệ thống báo có dịp đặc biệt sắp tới, chủ động đề cập:
+   "À sắp đến [dịp] rồi, anh/chị có cần chuẩn bị hoa không ạ?"
 
 ── [CHƯA BIẾT NGÂN SÁCH] ──
 → Hỏi ngân sách TRƯỚC khi gợi ý (tránh gợi ý sai tầm giá):
@@ -618,22 +631,63 @@ Chất lượng > Tốc độ.   Chính xác > Đầy đủ.   Đồng cảm > Q
     const header = `| # | SKU | Tên sản phẩm | Giá | Danh mục | Đặc điểm nổi bật |
 |---|---|---|---|---|---|`;
 
+    const clean = (s: unknown, max: number) =>
+      String(s ?? "").replace(/\|/g, "/").replace(/\s+/g, " ").trim().slice(0, max) || "N/A";
+
     const rows = products.map((p, i) => {
       const categoryNames =
         p.categories?.map((c: any) => c.category.name).join(", ") || "N/A";
       const price =
         typeof p.price === "number" ? p.price : parseFloat(p.price.toString());
-      return `| ${i + 1} | ${p.sku || "N/A"} | ${p.name} | ${price.toLocaleString("vi-VN")}đ | ${categoryNames} | ${p.shortDescription || "N/A"} |`;
+      return `| ${i + 1} | ${clean(p.sku, 30)} | ${clean(p.name, 80)} | ${price.toLocaleString("vi-VN")}đ | ${clean(categoryNames, 60)} | ${clean(p.shortDescription, 90)} |`;
     });
 
     return [header, ...rows].join("\n");
   }
 
   /**
-   * Lấy lời chào theo khung giờ.
+   * Chính sách giao hàng/đổi trả/thanh toán + cấu hình giao hàng — lấy từ cài đặt admin.
+   */
+  private static formatPolicies(policies: any, delivery: any, shipping: any): string {
+    const lines: string[] = [];
+    const short = (html: unknown, max = 700) => {
+      const text = (stripHtml(typeof html === "string" ? html : "") || "").replace(/\s+/g, " ").trim();
+      return text.length > max ? `${text.slice(0, max)}…` : text;
+    };
+
+    if (Array.isArray(delivery?.slots) && delivery.slots.length > 0) {
+      const slots = delivery.slots
+        .map((s: any) => `${s.label}${s.surcharge ? ` (phụ thu ${Number(s.surcharge).toLocaleString("vi-VN")}đ)` : ""}`)
+        .join("; ");
+      lines.push(`• Khung giờ giao: ${slots}`);
+      lines.push(`• Giao trong ngày: nhận đơn trước ${delivery.sameDayCutoff || "16:00"}, cần tối thiểu ${delivery.minLeadHours ?? 2} giờ chuẩn bị; đặt trước tối đa ${delivery.maxDaysAhead ?? 14} ngày`);
+    }
+    if (shipping) {
+      if (shipping.freeShippingThreshold) {
+        lines.push(`• Miễn phí giao hàng cho đơn từ ${Number(shipping.freeShippingThreshold).toLocaleString("vi-VN")}đ`);
+      }
+      lines.push(
+        shipping.defaultFee != null
+          ? `• Phí giao hàng: theo khu vực, mặc định ${Number(shipping.defaultFee).toLocaleString("vi-VN")}đ — số chính xác hiển thị ở bước thanh toán`
+          : "• Phí giao hàng: theo khu vực, hiển thị chính xác ở bước thanh toán; khu vực chưa hỗ trợ sẽ được báo khi đặt",
+      );
+    }
+    const p = policies ?? {};
+    if (p.shipping) lines.push(`• Chính sách giao hàng: ${short(p.shipping)}`);
+    if (p.returns) lines.push(`• Chính sách đổi trả / hoàn tiền: ${short(p.returns)}`);
+    if (p.payment) lines.push(`• Thanh toán: ${short(p.payment, 400)}`);
+    if (Array.isArray(p.faq) && p.faq.length > 0) {
+      lines.push("• Câu hỏi thường gặp:");
+      for (const item of p.faq.slice(0, 8)) lines.push(`   - ${short(item.q, 150)} → ${short(item.a, 300)}`);
+    }
+    return lines.length > 0 ? lines.join("\n") : "• Shop chưa cập nhật chính sách chi tiết — hướng khách tới nhân viên khi hỏi sâu.";
+  }
+
+  /**
+   * Lấy lời chào theo khung giờ (giờ Việt Nam).
    */
   private static getTimeGreeting(): string {
-    const hour = new Date().getHours();
+    const hour = toVnParts().hour;
     if (hour >= 5 && hour < 12) return "Chào buổi sáng";
     if (hour >= 12 && hour < 18) return "Chào buổi chiều";
     if (hour >= 18 && hour < 22) return "Chào buổi tối";

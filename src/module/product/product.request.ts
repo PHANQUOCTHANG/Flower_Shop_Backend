@@ -51,6 +51,9 @@ const productFields = {
   images: z.array(productImageSchema),
   metaTitle: z.preprocess(emptyToNull, z.string().max(255).nullable()),
   metaDescription: z.preprocess(emptyToNull, z.string().max(500).nullable()),
+  // GĐ3: còn hàng / tồn kho (null = không theo dõi tồn)
+  isAvailable: formBoolean,
+  stockQuantity: z.preprocess(emptyToNull, z.coerce.number().int().min(0, "Tồn kho không được âm").nullable()),
 };
 
 // Giá so sánh (giá gốc trước giảm) phải lớn hơn giá bán
@@ -74,6 +77,8 @@ export const CreateProductSchema = z
     images: productFields.images.optional(),
     metaTitle: productFields.metaTitle.optional(),
     metaDescription: productFields.metaDescription.optional(),
+    isAvailable: productFields.isAvailable.optional(),
+    stockQuantity: productFields.stockQuantity.optional(),
   })
   .refine(comparePriceRule, {
     message: "Giá so sánh phải lớn hơn giá bán",

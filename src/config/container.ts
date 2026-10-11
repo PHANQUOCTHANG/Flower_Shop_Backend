@@ -74,6 +74,10 @@ import {
   INotificationService,
   NotificationService,
 } from "@/module/notification/notification.service";
+import { DeliveryService, IDeliveryService } from "@/module/delivery/delivery.service";
+import { ShippingService, IShippingService } from "@/module/shipping/shipping.service";
+import { CouponService, ICouponService } from "@/module/coupon/coupon.service";
+import { IOrderPricingService, OrderPricingService } from "@/module/order/pricing.service";
 
 // Refresh Token (khai báo sớm — UserService cần để thu hồi phiên khi khoá/đổi quyền)
 export const refreshTokenRepository: IRefreshTokenRepository =
@@ -146,6 +150,17 @@ export const notificationService: INotificationService = new NotificationService
 export const vnpayService: IVnpayService = new VnpayService();
 export const zalopayService: IZalopayService = new ZalopayService();
 
+// GĐ3: giao hàng theo khung giờ, phí ship theo vùng, mã giảm giá, tính tiền đơn
+export const deliveryService: IDeliveryService = new DeliveryService();
+export const shippingService: IShippingService = new ShippingService(prisma);
+export const couponService: ICouponService = new CouponService(prisma);
+export const orderPricingService: IOrderPricingService = new OrderPricingService(
+  salePricingService,
+  shippingService,
+  deliveryService,
+  couponService,
+);
+
 // Order
 const orderRepository: IOrderRepository = new OrderRepository(prisma);
 export const orderService: IOrderService = new OrderService(
@@ -154,7 +169,8 @@ export const orderService: IOrderService = new OrderService(
   userRepository,
   activityLogService,
   notificationService,
-  campaignRepository,
+  orderPricingService,
+  couponService,
   vnpayService,
   zalopayService,
 );
@@ -174,11 +190,11 @@ export const addressService: IAddressService = new AddressService(
 
 // Review
 const reviewRepository: IReviewRepository = new ReviewRepository(prisma);
+export const reviewImageService: IReviewImageService = new ReviewImageService();
 export const reviewService: IReviewService = new ReviewService(
   reviewRepository,
-  orderService,
+  reviewImageService,
 );
-export const reviewImageService: IReviewImageService = new ReviewImageService();
 
 // Wishlist
 const wishlistRepository: IWishlistRepository = new WishlistRepository(prisma);

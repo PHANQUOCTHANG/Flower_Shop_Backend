@@ -3,10 +3,12 @@ import * as orderCtrl from "./order.controller";
 import validationMiddleware from "@/middleware/validate.middleware";
 import {
   CheckoutSchema,
+  PreviewOrderSchema,
   UpdateOrderStatusSchema,
   CancelOrderSchema,
   AdminCancelOrderSchema,
   UpdatePaymentSchema,
+  InternalNoteSchema,
 } from "./order.request";
 import { checkoutRateLimiter } from "@/middleware/rateLimiter.middleware";
 import { requireRole } from "@/middleware/auth.middleware";
@@ -14,6 +16,9 @@ import { IdParamSchema } from "@/utils/validation";
 
 const router = Router();
 const STAFF = requireRole("ADMIN", "STAFF");
+
+// [POST] Xem trước tiền (CUSTOMER)
+router.post("/preview", validationMiddleware(PreviewOrderSchema), orderCtrl.preview);
 
 // [POST] Đặt hàng (CUSTOMER)
 router.post("/", checkoutRateLimiter, validationMiddleware(CheckoutSchema), orderCtrl.checkout);
@@ -63,6 +68,15 @@ router.patch(
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(AdminCancelOrderSchema),
   orderCtrl.adminCancelOrder,
+);
+
+// [PATCH] Ghi chú nội bộ (ADMIN/STAFF)
+router.patch(
+  "/:id/internal-note",
+  STAFF,
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(InternalNoteSchema),
+  orderCtrl.updateInternalNote,
 );
 
 // [PATCH] Admin ghi nhận thanh toán / hoàn tiền (chỉ ADMIN)

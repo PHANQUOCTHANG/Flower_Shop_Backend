@@ -135,6 +135,10 @@ export class ProductRepository implements IProductRepository {
         return { price: "asc" };
       case "price-desc":
         return { price: "desc" };
+      case "best-selling":
+        return [{ soldCount: "desc" }, { createdAt: "desc" }];
+      case "rating":
+        return [{ ratingAvg: "desc" }, { ratingCount: "desc" }, { createdAt: "desc" }];
       default:
         return { createdAt: "desc" };
     }

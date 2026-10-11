@@ -65,6 +65,38 @@ export class OrderResponseDto {
   // Hạn thanh toán online (nếu đang chờ)
   paymentExpiresAt: string | null;
 
+  // Các khoản tiền
+  subtotal: number;
+  shippingFee: number;
+  surcharge: number;
+  discountAmount: number;
+  couponCode: string | null;
+
+  // Giao hàng
+  deliveryDate: string | null; // YYYY-MM-DD
+  deliverySlot: string | null;
+  callBeforeDelivery: boolean;
+
+  // Người gửi & thiệp
+  senderName: string | null;
+  senderPhone: string | null;
+  isAnonymous: boolean;
+  cardMessage: string | null;
+
+  // Địa chỉ có cấu trúc
+  address: {
+    provinceCode: string | null;
+    provinceName: string | null;
+    districtCode: string | null;
+    districtName: string | null;
+    wardCode: string | null;
+    wardName: string | null;
+    streetDetail: string | null;
+  };
+
+  // Chỉ nhân viên thấy (service xoá trước khi trả cho khách)
+  internalNote?: string | null;
+
   items: OrderItemDetailDto[];
   payments?: PaymentResponseDto[];
   history?: OrderHistoryResponseDto[];
@@ -86,6 +118,32 @@ export class OrderResponseDto {
     this.note = order.note ?? null;
     this.createdAt = new Date(order.createdAt).toISOString();
     this.updatedAt = new Date(order.updatedAt).toISOString();
+
+    this.subtotal = Number(order.subtotal ?? order.totalPrice ?? 0);
+    this.shippingFee = Number(order.shippingFee ?? 0);
+    this.surcharge = Number(order.surcharge ?? 0);
+    this.discountAmount = Number(order.discountAmount ?? 0);
+    this.couponCode = order.couponCode ?? null;
+
+    this.deliveryDate = order.deliveryDate ? new Date(order.deliveryDate).toISOString().slice(0, 10) : null;
+    this.deliverySlot = order.deliverySlot ?? null;
+    this.callBeforeDelivery = order.callBeforeDelivery ?? true;
+
+    this.senderName = order.senderName ?? null;
+    this.senderPhone = order.senderPhone ?? null;
+    this.isAnonymous = order.isAnonymous ?? false;
+    this.cardMessage = order.cardMessage ?? null;
+
+    this.address = {
+      provinceCode: order.provinceCode ?? null,
+      provinceName: order.provinceName ?? null,
+      districtCode: order.districtCode ?? null,
+      districtName: order.districtName ?? null,
+      wardCode: order.wardCode ?? null,
+      wardName: order.wardName ?? null,
+      streetDetail: order.streetDetail ?? null,
+    };
+    this.internalNote = order.internalNote ?? null;
 
     this.items = order.items ? order.items.map((item: any) => new OrderItemDetailDto(item)) : [];
 

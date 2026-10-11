@@ -2,6 +2,7 @@ import { emailQueue } from "@/config/queue";
 import logger from "@/utils/logger";
 import prisma from "@/lib/prisma";
 import { IEmailService, OrderEmailData, OrderEmailStatus } from "@/module/auth/email/email.service";
+import settingService from "@/module/setting/setting.service";
 
 export type EmailJob =
   | { type: "order_confirmation"; orderId: string }
@@ -58,6 +59,14 @@ export class NotificationService implements INotificationService {
       },
     });
     if (!order?.user?.email) return null;
+
+    // Nhãn khung giờ giao từ cấu hình (đơn chỉ lưu id khung giờ)
+    let deliverySlotLabel: string | null = null;
+    if (order.deliverySlot) {
+      const cfg = await settingService.getSetting<{ slots?: { id: string; label: string }[] }>("deliveryConfig").catch(() => null);
+      deliverySlotLabel = cfg?.slots?.find((s) => s.id === order.deliverySlot)?.label ?? order.deliverySlot;
+    }
+
     return {
       to: order.user.email,
       order: {
@@ -72,6 +81,16 @@ export class NotificationService implements INotificationService {
         shippingAddress: order.shippingAddress,
         shippingPhone: order.shippingPhone,
         cancelReason: order.cancelReason,
+        deliveryDate: order.deliveryDate ? order.deliveryDate.toISOString().slice(0, 10) : null,
+        deliverySlotLabel,
+        senderName: order.senderName,
+        isAnonymous: order.isAnonymous,
+        cardMessage: order.cardMessage,
+        subtotal: Number(order.subtotal),
+        shippingFee: Number(order.shippingFee),
+        surcharge: Number(order.surcharge),
+        discountAmount: Number(order.discountAmount),
+        couponCode: order.couponCode,
         items: order.items.map((i) => ({
           productName: i.productName || i.product?.name || "Sản phẩm",
           quantity: i.quantity,

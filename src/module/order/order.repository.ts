@@ -67,6 +67,33 @@ export interface CreateOrderInput {
   status: OrderStatus;
   idempotencyKey?: string | null;
   items: CreateOrderLine[];
+  // Các khoản tiền do PricingService tính; tạm tính được tính lại trong transaction
+  // (sau khi giữ suất sale) nên tổng tiền luôn khớp với dòng hàng đã ghi
+  charges: {
+    shippingFee: number;
+    surcharge: number;
+    discountAmount: number;
+    couponCode?: string | null;
+  };
+  // Ngày/khung giờ giao, người gửi, thiệp, địa chỉ có cấu trúc
+  details: {
+    deliveryDate?: Date | null;
+    deliverySlot?: string | null;
+    senderName?: string | null;
+    senderPhone?: string | null;
+    isAnonymous?: boolean;
+    cardMessage?: string | null;
+    callBeforeDelivery?: boolean;
+    provinceCode?: string | null;
+    provinceName?: string | null;
+    districtCode?: string | null;
+    districtName?: string | null;
+    wardCode?: string | null;
+    wardName?: string | null;
+    streetDetail?: string | null;
+  };
+  // Chạy trong cùng transaction sau khi tạo đơn (ghi nhận lượt dùng mã giảm giá)
+  afterCreate?: (tx: Prisma.TransactionClient, orderId: string) => Promise<void>;
   // Giao dịch thanh toán khởi tạo cùng đơn (txnRef sinh từ orderCode ở callback)
   payment: {
     gateway: string;
@@ -102,6 +129,14 @@ const ORDER_INCLUDE = {
   history: { orderBy: { createdAt: "asc" as const } },
 } satisfies Prisma.OrderInclude;
 
+// Sản phẩm vừa hết hàng / ngừng bán trong lúc đặt (kiểm tra có điều kiện trong transaction)
+export class OutOfStockError extends Error {
+  constructor(productName: string) {
+    super(`"${productName}" vừa hết hàng hoặc ngừng bán, vui lòng cập nhật giỏ hàng`);
+    this.name = "OutOfStockError";
+  }
+}
+
 export class TransitionConflictError extends Error {
   constructor(message = "Trạng thái đơn hàng đã thay đổi, vui lòng tải lại") {
     super(message);
@@ -132,6 +167,11 @@ export interface IOrderRepository {
   ): Promise<Order | null>;
   // Hoàn suất flash sale đã giữ cho các dòng của đơn
   releaseSaleQuota(orderId: string): Promise<void>;
+  // Hoàn tồn kho khi huỷ đơn (chỉ sản phẩm có theo dõi tồn)
+  restoreStock(orderId: string): Promise<void>;
+  // Cộng số lượng đã bán khi đơn hoàn tất
+  incrementSoldCount(orderId: string): Promise<void>;
+  updateInternalNote(orderId: string, note: string | null): Promise<OrderWithRelations | null>;
   // Payments
   createPayment(data: {
     orderId: string;
@@ -217,9 +257,27 @@ export class OrderRepository implements IOrderRepository {
           }
         }
 
+        // Trừ tồn kho có điều kiện — sản phẩm không theo dõi tồn (null) vẫn phải đang bán
+        const stock = await tx.product.updateMany({
+          where: {
+            id: line.productId,
+            status: "active",
+            deletedAt: null,
+            isAvailable: true,
+            OR: [{ stockQuantity: null }, { stockQuantity: { gte: line.quantity } }],
+          },
+          data: { stockQuantity: { decrement: line.quantity } },
+        });
+        if (stock.count !== 1) throw new OutOfStockError(line.productName ?? "Sản phẩm");
+
         totalPrice += finalPrice * line.quantity;
         lines.push({ ...line, finalPrice, keepCampaign });
       }
+
+      // Tạm tính sau khi giữ suất sale; tổng = tạm tính + phí giao + phụ thu − giảm giá
+      const subtotal = totalPrice;
+      const discountAmount = Math.min(input.charges.discountAmount, subtotal + input.charges.shippingFee);
+      totalPrice = Math.max(0, Math.round(subtotal + input.charges.shippingFee + input.charges.surcharge - discountAmount));
 
       // 2. Mã đơn từ sequence
       const [{ nextval }] = await tx.$queryRaw<{ nextval: bigint }[]>`SELECT nextval('order_code_seq')`;
@@ -238,6 +296,25 @@ export class OrderRepository implements IOrderRepository {
           name: input.name ?? null,
           note: input.note ?? null,
           idempotencyKey: input.idempotencyKey ?? null,
+          subtotal,
+          shippingFee: input.charges.shippingFee,
+          surcharge: input.charges.surcharge,
+          discountAmount,
+          couponCode: input.charges.couponCode ?? null,
+          deliveryDate: input.details.deliveryDate ?? null,
+          deliverySlot: input.details.deliverySlot ?? null,
+          senderName: input.details.senderName ?? null,
+          senderPhone: input.details.senderPhone ?? null,
+          isAnonymous: input.details.isAnonymous ?? false,
+          cardMessage: input.details.cardMessage ?? null,
+          callBeforeDelivery: input.details.callBeforeDelivery ?? true,
+          provinceCode: input.details.provinceCode ?? null,
+          provinceName: input.details.provinceName ?? null,
+          districtCode: input.details.districtCode ?? null,
+          districtName: input.details.districtName ?? null,
+          wardCode: input.details.wardCode ?? null,
+          wardName: input.details.wardName ?? null,
+          streetDetail: input.details.streetDetail ?? null,
           items: {
             create: lines.map((l) => ({
               productId: l.productId,
@@ -277,7 +354,10 @@ export class OrderRepository implements IOrderRepository {
         },
       });
 
-      // 5. Xoá đúng các dòng giỏ thuộc đơn (COD/chuyển khoản)
+      // 5. Hook cùng transaction (mã giảm giá) — lỗi ở đây huỷ toàn bộ đơn
+      if (input.afterCreate) await input.afterCreate(tx, created.id);
+
+      // 6. Xoá đúng các dòng giỏ thuộc đơn (COD/chuyển khoản)
       if (input.clearCartId) {
         await tx.cartItem.deleteMany({
           where: {
@@ -492,6 +572,51 @@ export class OrderRepository implements IOrderRepository {
         await tx.orderItem.update({ where: { id: item.id }, data: { campaignItemId: null } });
       }
     });
+  }
+
+  async restoreStock(orderId: string): Promise<void> {
+    const items = await this.prisma.orderItem.findMany({
+      where: { orderId },
+      select: { productId: true, quantity: true },
+    });
+    if (items.length === 0) return;
+    await this.prisma.$transaction(
+      items.map((item) =>
+        this.prisma.product.updateMany({
+          where: { id: item.productId, stockQuantity: { not: null } },
+          data: { stockQuantity: { increment: item.quantity } },
+        }),
+      ),
+    );
+  }
+
+  async incrementSoldCount(orderId: string): Promise<void> {
+    const items = await this.prisma.orderItem.findMany({
+      where: { orderId },
+      select: { productId: true, quantity: true },
+    });
+    if (items.length === 0) return;
+    await this.prisma.$transaction(
+      items.map((item) =>
+        this.prisma.product.updateMany({
+          where: { id: item.productId },
+          data: { soldCount: { increment: item.quantity } },
+        }),
+      ),
+    );
+  }
+
+  async updateInternalNote(orderId: string, note: string | null): Promise<OrderWithRelations | null> {
+    try {
+      return await this.prisma.order.update({
+        where: { id: orderId },
+        data: { internalNote: note },
+        include: ORDER_INCLUDE,
+      });
+    } catch (error: any) {
+      if (error.code === "P2025") return null;
+      throw error;
+    }
   }
 
   // ─── Payments ─────────────────────────────────────────────────────────────

@@ -19,6 +19,14 @@ export class ProductResponseDto {
   thumbnailWidth: number | null;
   thumbnailHeight: number | null;
   status: string;
+  metaTitle: string | null;
+  metaDescription: string | null;
+  // GĐ3: còn hàng / tồn kho / thống kê
+  isAvailable: boolean;
+  stockQuantity: number | null;
+  ratingAvg: number;
+  ratingCount: number;
+  soldCount: number;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -53,6 +61,13 @@ export class ProductResponseDto {
     this.thumbnailWidth = product.thumbnailWidth ?? null;
     this.thumbnailHeight = product.thumbnailHeight ?? null;
     this.status = product.status;
+    this.metaTitle = (product as any).metaTitle ?? null;
+    this.metaDescription = (product as any).metaDescription ?? null;
+    this.isAvailable = (product as any).isAvailable ?? true;
+    this.stockQuantity = (product as any).stockQuantity ?? null;
+    this.ratingAvg = Number((product as any).ratingAvg ?? 0);
+    this.ratingCount = Number((product as any).ratingCount ?? 0);
+    this.soldCount = Number((product as any).soldCount ?? 0);
     this.createdAt = product.createdAt.toISOString();
     this.updatedAt = product.updatedAt.toISOString();
     this.deletedAt = product.deletedAt ? product.deletedAt.toISOString() : null;

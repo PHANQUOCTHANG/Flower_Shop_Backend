@@ -1,56 +1,58 @@
 import { Router } from "express";
-import * as reviewController from "./review.controller";
-import { CreateReviewSchema } from "./review.request";
 import { z } from "zod";
+import * as reviewController from "./review.controller";
+import { CreateReviewSchema, UpdateReviewVisibilitySchema, ReplyReviewSchema } from "./review.request";
 import validationMiddleware from "@/middleware/validate.middleware";
 import { requireAuth } from "@/middleware/auth.middleware";
+import { requirePermission, PERMISSIONS } from "@/config/permissions";
 import { uploadReviewMedia } from "@/middleware/upload.middleware";
 import { apiActionRateLimiter, uploadRateLimiter } from "@/middleware/rateLimiter.middleware";
+import { IdParamSchema } from "@/utils/validation";
 
 const router = Router();
-
-const UuidParamSchema = z.object({
-  id: z.string().uuid("ID không hợp lệ"),
-});
 
 const ProductIdParamSchema = z.object({
   productId: z.string().uuid("ID sản phẩm không hợp lệ"),
 });
 
-// --- PUBLIC ROUTES ---
+// --- Công khai ---
+router.get("/product/slug/:slug", reviewController.getReviewsByProductSlug);
+router.get("/product/:productId", validationMiddleware(ProductIdParamSchema, "params"), reviewController.getProductReviews);
 
-// Xem đánh giá theo slug sản phẩm (dùng trang chi tiết) — đặt TRƯỚC route :productId
-router.get(
-  "/product/slug/:slug",
-  reviewController.getReviewsByProductSlug,
-);
+// --- Quản trị (đặt trước /:id) ---
+router.get("/admin", requireAuth, requirePermission(PERMISSIONS.REVIEW_MODERATE), reviewController.listAdmin);
 
-// Xem đánh giá theo productId
-router.get(
-  "/product/:productId",
-  validationMiddleware(ProductIdParamSchema, "params"),
-  reviewController.getProductReviews,
-);
+// --- Cần đăng nhập ---
+router.get("/me/pending", requireAuth, reviewController.getMyPending);
 
-// --- PROTECTED ROUTES (Cần đăng nhập) ---
-
-// Tạo đánh giá mới — multer upload trước, validate body sau (giống product)
 router.post(
   "/",
   requireAuth,
   apiActionRateLimiter,
   uploadRateLimiter,
-  uploadReviewMedia,                              // upload file lên Cloudinary (file mồ côi được dọn nếu request lỗi)
-  validationMiddleware(CreateReviewSchema, "body"), // validate text fields sau upload
+  uploadReviewMedia,
+  validationMiddleware(CreateReviewSchema, "body"),
   reviewController.createReview,
 );
 
-// Xóa đánh giá (Chủ nhân hoặc Admin/Staff)
-router.delete(
-  "/:id",
+router.patch(
+  "/:id/visibility",
   requireAuth,
-  validationMiddleware(UuidParamSchema, "params"),
-  reviewController.deleteReview,
+  requirePermission(PERMISSIONS.REVIEW_MODERATE),
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(UpdateReviewVisibilitySchema),
+  reviewController.setVisibility,
 );
+
+router.patch(
+  "/:id/reply",
+  requireAuth,
+  requirePermission(PERMISSIONS.REVIEW_MODERATE),
+  validationMiddleware(IdParamSchema, "params"),
+  validationMiddleware(ReplyReviewSchema),
+  reviewController.reply,
+);
+
+router.delete("/:id", requireAuth, validationMiddleware(IdParamSchema, "params"), reviewController.deleteReview);
 
 export default router;

@@ -1,10 +1,10 @@
 import { z } from "zod";
+import { UUID_SCHEMA } from "@/utils/validation";
 
-// Schema tạo đánh giá — dùng z.coerce vì form-data gửi text fields dưới dạng string
+// Tạo đánh giá — gắn với một dòng đơn đã hoàn tất (mỗi dòng đánh giá một lần).
+// z.coerce vì form-data gửi text fields dưới dạng string.
 export const CreateReviewSchema = z.object({
-  productId: z.string().uuid("ID sản phẩm không hợp lệ"),
-  orderId: z.string().uuid("ID đơn hàng không hợp lệ").optional(),
-  // coerce: multipart/form-data gửi rating là string → ép kiểu sang number
+  orderItemId: UUID_SCHEMA,
   rating: z.coerce
     .number()
     .int()
@@ -13,10 +13,16 @@ export const CreateReviewSchema = z.object({
   content: z.string().trim().max(1000, "Nội dung đánh giá không quá 1000 ký tự").optional(),
 });
 
-// Schema cập nhật trạng thái hiển thị (dành cho Admin)
-export const UpdateReviewStatusSchema = z.object({
+// Admin: ẩn / hiện
+export const UpdateReviewVisibilitySchema = z.object({
   isVisible: z.boolean(),
 });
 
+// Admin: phản hồi của shop (chuỗi rỗng = xoá phản hồi)
+export const ReplyReviewSchema = z.object({
+  reply: z.string().trim().max(1000, "Phản hồi không quá 1000 ký tự"),
+});
+
 export type CreateReviewDto = z.infer<typeof CreateReviewSchema>;
-export type UpdateReviewStatusDto = z.infer<typeof UpdateReviewStatusSchema>;
+export type UpdateReviewVisibilityDto = z.infer<typeof UpdateReviewVisibilitySchema>;
+export type ReplyReviewDto = z.infer<typeof ReplyReviewSchema>;

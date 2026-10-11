@@ -157,6 +157,17 @@ model Product {
   thumbnailWidth    Int?     @map("thumbnail_width")
   thumbnailHeight   Int?     @map("thumbnail_height")
   status            String   @default("active") @db.VarChar(20)
+  metaTitle         String?  @map("meta_title") @db.VarChar(255)
+  metaDescription   String?  @map("meta_description") @db.VarChar(500)
+
+  // Tình trạng còn hàng: cờ + số lượng tuỳ chọn (null = không giới hạn)
+  isAvailable   Boolean @default(true) @map("is_available")
+  stockQuantity Int?    @map("stock_quantity")
+
+  // Số liệu tổng hợp cập nhật trong transaction đánh giá / hoàn tất đơn
+  ratingAvg   Decimal @default(0) @map("rating_avg") @db.Decimal(2, 1)
+  ratingCount Int     @default(0) @map("rating_count")
+  soldCount   Int     @default(0) @map("sold_count")
 
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz
@@ -176,6 +187,8 @@ model Product {
   @@index([status])
   @@index([price])
   @@index([createdAt])
+  @@index([status, deletedAt, createdAt(sort: Desc)])
+  @@index([soldCount])
   @@map("products")
 }
 
@@ -248,6 +261,36 @@ model Order {
   cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz
   cancelReason String?   @map("cancel_reason") @db.Text
 
+  // Các khoản tiền do server tính (totalPrice = subtotal + shippingFee + surcharge - discountAmount)
+  subtotal       Decimal @default(0) @db.Decimal(12, 2)
+  shippingFee    Decimal @default(0) @map("shipping_fee") @db.Decimal(12, 2)
+  surcharge      Decimal @default(0) @db.Decimal(12, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  couponCode     String? @map("coupon_code") @db.VarChar(30)
+
+  // Giao hàng: ngày + khung giờ (id khung trong deliveryConfig)
+  deliveryDate DateTime? @map("delivery_date") @db.Date
+  deliverySlot String?   @map("delivery_slot") @db.VarChar(30)
+
+  // Người đặt ≠ người nhận; `name`/`shippingPhone` là người nhận
+  senderName         String? @map("sender_name") @db.VarChar(150)
+  senderPhone        String? @map("sender_phone") @db.VarChar(20)
+  isAnonymous        Boolean @default(false) @map("is_anonymous")
+  cardMessage        String? @map("card_message") @db.VarChar(500)
+  callBeforeDelivery Boolean @default(true) @map("call_before_delivery")
+
+  // Địa chỉ có cấu trúc (shippingAddress là chuỗi ghép để hiển thị)
+  provinceCode String? @map("province_code") @db.VarChar(10)
+  provinceName String? @map("province_name") @db.VarChar(100)
+  districtCode String? @map("district_code") @db.VarChar(10)
+  districtName String? @map("district_name") @db.VarChar(100)
+  wardCode     String? @map("ward_code") @db.VarChar(10)
+  wardName     String? @map("ward_name") @db.VarChar(100)
+  streetDetail String? @map("street_detail") @db.Text
+
+  // Ghi chú nội bộ của nhân viên
+  internalNote String? @map("internal_note") @db.Text
+
   name            String?       @map("name") @db.Text
   shippingAddress String?       @map("shipping_address") @db.Text
   shippingPhone   String?       @map("shipping_phone") @db.VarChar(20)
@@ -258,12 +301,14 @@ model Order {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
-  user     User                 @relation(fields: [userId], references: [id])
-  items    OrderItem[]
-  payments Payment[]
-  history  OrderStatusHistory[]
+  user       User                 @relation(fields: [userId], references: [id])
+  items      OrderItem[]
+  payments   Payment[]
+  history    OrderStatusHistory[]
+  redemption CouponRedemption?
 
   @@unique([userId, idempotencyKey])
+  @@index([deliveryDate])
   @@index([userId, createdAt(sort: Desc)])
   @@index([status, createdAt(sort: Desc)])
   @@index([status])
@@ -343,9 +388,16 @@ model Review {
   content   String? @db.Text
   isVisible Boolean @default(true) @map("is_visible")
 
-  userId    String  @map("user_id")
-  productId String  @map("product_id")
-  orderId   String? @map("order_id")
+  userId      String  @map("user_id")
+  productId   String  @map("product_id")
+  orderId     String? @map("order_id")
+  // Mỗi dòng đơn chỉ đánh giá một lần (mua 2 lần → đánh giá được 2 lần)
+  orderItemId String? @unique @map("order_item_id")
+
+  // Phản hồi của shop
+  reply       String?   @db.Text
+  repliedAt   DateTime? @map("replied_at") @db.Timestamptz
+  repliedById String?   @map("replied_by_id")
 
   user    User          @relation(fields: [userId], references: [id])
   product Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
@@ -359,7 +411,70 @@ model Review {
   @@index([userId])
   @@index([rating])
   @@index([userId, productId]) // Tối ưu query kiểm tra duplicate review
+  @@index([productId, isVisible, createdAt(sort: Desc)])
   @@map("reviews")
+}
+
+// Phí giao hàng theo tỉnh / quận (districtCode null = cả tỉnh)
+model ShippingZone {
+  id           String   @id @default(uuid())
+  provinceCode String   @map("province_code") @db.VarChar(10)
+  provinceName String   @map("province_name") @db.VarChar(100)
+  districtCode String?  @map("district_code") @db.VarChar(10)
+  districtName String?  @map("district_name") @db.VarChar(100)
+  fee          Decimal  @db.Decimal(12, 2)
+  expressFee   Decimal? @map("express_fee") @db.Decimal(12, 2)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([provinceCode, districtCode])
+  @@index([provinceCode])
+  @@map("shipping_zones")
+}
+
+// Mã giảm giá
+model Coupon {
+  id               String   @id @default(uuid())
+  code             String   @unique @db.VarChar(30) // lưu chữ hoa
+  description      String?  @db.VarChar(255)
+  type             String   @db.VarChar(20) // PERCENTAGE | FIXED_AMOUNT | FREE_SHIPPING
+  value            Decimal  @db.Decimal(12, 2)
+  maxDiscount      Decimal? @map("max_discount") @db.Decimal(12, 2)
+  minOrderValue    Decimal? @map("min_order_value") @db.Decimal(12, 2)
+  startDate        DateTime @map("start_date") @db.Timestamptz
+  endDate          DateTime @map("end_date") @db.Timestamptz
+  usageLimit       Int?     @map("usage_limit")
+  usedCount        Int      @default(0) @map("used_count")
+  perUserLimit     Int      @default(1) @map("per_user_limit")
+  firstOrderOnly   Boolean  @default(false) @map("first_order_only")
+  // Không áp cho dòng hàng đang giảm theo chiến dịch
+  excludeSaleItems Boolean  @default(false) @map("exclude_sale_items")
+  isActive         Boolean  @default(true) @map("is_active")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  redemptions CouponRedemption[]
+
+  @@index([isActive, startDate, endDate])
+  @@map("coupons")
+}
+
+model CouponRedemption {
+  id         String    @id @default(uuid())
+  couponId   String    @map("coupon_id")
+  userId     String    @map("user_id")
+  orderId    String    @unique @map("order_id")
+  amount     Decimal   @db.Decimal(12, 2)
+  // Hoàn lượt khi đơn bị huỷ
+  releasedAt DateTime? @map("released_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  coupon Coupon @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, userId])
+  @@map("coupon_redemptions")
 }
 
 model ReviewMedia {

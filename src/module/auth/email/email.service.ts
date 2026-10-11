@@ -49,6 +49,18 @@ export interface OrderEmailData {
   cancelReason?: string | null;
   items: OrderEmailItem[];
   createdAt: Date | string;
+
+  // GĐ3: giao hàng, người gửi, thiệp, các khoản tiền
+  deliveryDate?: string | null; // YYYY-MM-DD
+  deliverySlotLabel?: string | null;
+  senderName?: string | null;
+  isAnonymous?: boolean;
+  cardMessage?: string | null;
+  subtotal?: number;
+  shippingFee?: number;
+  surcharge?: number;
+  discountAmount?: number;
+  couponCode?: string | null;
 }
 
 export interface IEmailService {
@@ -200,6 +212,28 @@ export class EmailService implements IEmailService {
 
     const cta = opts.cta ?? { label: "Xem chi tiết đơn hàng", href: orderUrl };
 
+    const deliveryDateText = order.deliveryDate
+      ? new Date(`${order.deliveryDate}T00:00:00+07:00`).toLocaleDateString("vi-VN", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })
+      : "";
+    const deliveryLine =
+      deliveryDateText || order.deliverySlotLabel
+        ? `<p style="margin: 8px 0; color: #333;"><strong>Thời gian giao:</strong> ${escapeHtml([deliveryDateText, order.deliverySlotLabel].filter(Boolean).join(" · "))}</p>`
+        : "";
+
+    const chargeRow = (label: string, value: string, color = "#555") =>
+      `<div style="font-size: 14px; color: ${color}; margin-bottom: 6px;"><span style="margin-right: 12px;">${label}:</span><span>${value}</span></div>`;
+    const hasBreakdown = order.subtotal != null;
+    const chargeLines = hasBreakdown
+      ? [
+          chargeRow("Tạm tính", money(order.subtotal)),
+          order.shippingFee ? chargeRow("Phí giao hàng", money(order.shippingFee)) : chargeRow("Phí giao hàng", "Miễn phí"),
+          order.surcharge ? chargeRow("Phụ thu", money(order.surcharge)) : "",
+          order.discountAmount
+            ? chargeRow(`Giảm giá${order.couponCode ? ` (${escapeHtml(order.couponCode)})` : ""}`, `-${money(order.discountAmount)}`, "#16a34a")
+            : "",
+        ].join("")
+      : "";
+
     return `
       <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 20px; max-width: 600px; margin: 0 auto;">
         <div style="background-color: ${opts.headerColor}; padding: 20px; border-radius: 8px 8px 0 0; text-align: center;">
@@ -218,7 +252,10 @@ export class EmailService implements IEmailService {
               <p style="margin: 8px 0; color: #333;"><strong>Điện thoại:</strong> ${escapeHtml(order.shippingPhone)}</p>
               <p style="margin: 8px 0; color: #333;"><strong>Địa chỉ giao hàng:</strong> ${escapeHtml(order.shippingAddress)}</p>
               ${paymentLabel ? `<p style="margin: 8px 0; color: #333;"><strong>Thanh toán:</strong> ${escapeHtml(paymentLabel)} — ${paymentState}</p>` : ""}
-              ${order.note ? `<p style="margin: 8px 0; color: #333;"><strong>Lời chúc / ghi chú:</strong> ${escapeHtml(order.note)}</p>` : ""}
+              ${deliveryLine}
+              ${order.senderName ? `<p style="margin: 8px 0; color: #333;"><strong>Người gửi:</strong> ${escapeHtml(order.senderName)}${order.isAnonymous ? " (giao ẩn danh)" : ""}</p>` : ""}
+              ${order.cardMessage ? `<p style="margin: 8px 0; color: #333;"><strong>Lời nhắn trên thiệp:</strong> <em>${escapeHtml(order.cardMessage)}</em></p>` : ""}
+              ${order.note ? `<p style="margin: 8px 0; color: #333;"><strong>Ghi chú:</strong> ${escapeHtml(order.note)}</p>` : ""}
               ${opts.extraInfo ?? ""}
             </div>
           </div>
@@ -237,6 +274,7 @@ export class EmailService implements IEmailService {
               <tbody>${itemsHtml}</tbody>
             </table>
             <div style="margin-top: 20px; padding-top: 20px; border-top: 2px solid ${opts.headerColor}; text-align: right;">
+              ${chargeLines}
               <span style="font-size: 16px; font-weight: bold; color: #333; margin-right: 12px;">Tổng cộng:</span>
               <span style="font-size: 22px; font-weight: bold; color: ${opts.headerColor};">${money(order.totalPrice)}</span>
             </div>

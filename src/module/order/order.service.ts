@@ -5,12 +5,15 @@ import {
   OrderWithRelations,
   TransitionActor,
   TransitionConflictError,
+  OutOfStockError,
   DashboardStats,
 } from "./order.repository";
-import { ICampaignRepository } from "../campaign/campaign.repository";
 import { ICartRepository } from "../cart/cart.repository";
 import { OrderResponseDto } from "./order.response";
-import { CheckoutDto, UpdatePaymentDto } from "@/module/order/order.request";
+import { CheckoutDto, PreviewOrderDto, UpdatePaymentDto } from "@/module/order/order.request";
+import { IOrderPricingService, PricingResult } from "./pricing.service";
+import { ICouponService } from "@/module/coupon/coupon.service";
+import { dateKeyToDate } from "@/utils/vnTime";
 import { OrderStatus, PaymentStatus } from "@prisma/client";
 import { getCache, setCache, deleteCache, deleteCacheByPattern } from "@/utils/cache";
 import { IUserRepository } from "@/module/user/user.repository";
@@ -82,6 +85,9 @@ export interface CheckoutResult {
   reused: boolean;
 }
 
+// Kết quả xem trước — không lộ entity coupon ra ngoài
+export type OrderPreview = Omit<PricingResult, "couponEntity">;
+
 export interface OrderStatusSnapshot {
   id: string;
   orderCode: string;
@@ -94,6 +100,8 @@ export interface OrderStatusSnapshot {
 }
 
 export interface IOrderService {
+  // Xem trước tiền: cùng một hàm tính với checkout nên số khách thấy = số ghi vào đơn
+  preview(userId: string, dto: PreviewOrderDto): Promise<OrderPreview>;
   checkout(userId: string, dto: CheckoutDto, ipAddress: string): Promise<CheckoutResult>;
   retryPayment(orderId: string, userId: string, ipAddress: string): Promise<{ paymentUrl: string; order: OrderResponseDto }>;
   getStatus(orderId: string, userId: string, role: string): Promise<OrderStatusSnapshot>;
@@ -115,6 +123,7 @@ export interface IOrderService {
   cancelOrder(orderId: string, userId: string, reason?: string): Promise<OrderResponseDto>;
   adminCancelOrder(orderId: string, reason: string, actor: TransitionActor): Promise<OrderResponseDto>;
   updatePayment(orderId: string, dto: UpdatePaymentDto, actor: TransitionActor): Promise<OrderResponseDto>;
+  updateInternalNote(orderId: string, note: string | null): Promise<OrderResponseDto>;
   updateOrderItemReviewStatus(orderId: string, productId: string, isReview: boolean): Promise<any>;
   findAllCustomers(query: any): Promise<any>;
   getDashboardStats(): Promise<DashboardStats>;
@@ -133,10 +142,31 @@ export class OrderService implements IOrderService {
     protected readonly userRepo: IUserRepository,
     private readonly activityLogService: IActivityLogService,
     private readonly notifications: INotificationService,
-    private readonly campaignRepo: ICampaignRepository,
+    private readonly pricingService: IOrderPricingService,
+    private readonly couponService: ICouponService,
     private readonly vnpayService: IVnpayService,
     private readonly zalopayService: IZalopayService,
   ) {}
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Xem trước đơn (tạm tính, phí giao, phụ thu, mã giảm giá)
+  // ═══════════════════════════════════════════════════════════════════════════
+  async preview(userId: string, dto: PreviewOrderDto): Promise<OrderPreview> {
+    const cart = await this.cartRepo.findByUserId(userId);
+    if (!cart || cart.items.length === 0) throw new AppError("Giỏ hàng của bạn đang trống", 400);
+
+    const { couponEntity: _coupon, ...result } = await this.pricingService.calculate(cart.items, {
+      userId,
+      paymentMethod: dto.paymentMethod,
+      provinceCode: dto.provinceCode,
+      districtCode: dto.districtCode,
+      deliveryDate: dto.deliveryDate,
+      deliverySlot: dto.deliverySlot,
+      couponCode: dto.couponCode,
+    });
+    void _coupon;
+    return result;
+  }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // Đặt hàng (một đường duy nhất cho COD / chuyển khoản / VNPay / ZaloPay)
@@ -150,47 +180,56 @@ export class OrderService implements IOrderService {
       if (existing) return this.reuseExisting(existing, ipAddress);
     }
 
-    // 1. Giỏ hàng
+    // 1. Giỏ hàng + tính tiền (cùng hàm với API xem trước)
     const cart = await this.cartRepo.findByUserId(userId);
     if (!cart || cart.items.length === 0) {
       throw new AppError("Giỏ hàng của bạn đang trống", 400);
     }
-    this.assertCartItemsAvailable(cart.items);
 
-    // 2. Chiến dịch đang chạy — đọc thẳng DB (không qua cache 60 giây)
-    const activeCampaign = await this.campaignRepo.findActiveCampaign();
-    const saleByProduct = new Map<string, { id: string; salePrice: number }>();
-    if (activeCampaign?.items) {
-      for (const item of activeCampaign.items) {
-        saleByProduct.set(item.productId, { id: item.id, salePrice: Number(item.salePrice) });
-      }
+    const pricing = await this.pricingService.calculate(cart.items, {
+      userId,
+      paymentMethod: dto.paymentMethod,
+      provinceCode: dto.provinceCode,
+      districtCode: dto.districtCode,
+      deliveryDate: dto.deliveryDate,
+      deliverySlot: dto.deliverySlot,
+      couponCode: dto.couponCode,
+    });
+    if (pricing.errors.length > 0) throw new AppError(pricing.errors.join(". "), 400);
+    if (dto.couponCode && !pricing.coupon?.valid) {
+      throw new AppError(pricing.coupon?.reason || "Mã giảm giá không hợp lệ", 400);
     }
 
-    const lines: CreateOrderLine[] = cart.items.map((item: any) => {
-      const product = item.product;
-      const originalPrice = Number(product.price);
-      const sale = saleByProduct.get(product.id);
-      return {
-        productId: product.id,
-        quantity: item.quantity,
-        unitPrice: sale ? sale.salePrice : originalPrice,
-        originalPrice,
-        campaignItemId: sale?.id ?? null,
-        productName: product.name,
-        productThumbnail: product.thumbnailUrl,
-        productSku: product.sku,
-      };
-    });
+    const lines: CreateOrderLine[] = pricing.lines.map((l) => ({
+      productId: l.productId,
+      quantity: l.quantity,
+      unitPrice: l.unitPrice,
+      originalPrice: l.originalPrice,
+      campaignItemId: l.campaignItemId,
+      productName: l.name,
+      productThumbnail: l.thumbnail,
+      productSku: l.sku,
+    }));
+
+    // Người gửi mặc định là chủ tài khoản
+    const profile = await this.userRepo.findById(userId);
+    const senderName = dto.senderName || profile?.fullName || null;
+    const senderPhone = dto.senderPhone || profile?.phone || null;
+
+    const shippingAddress = [dto.streetDetail, dto.wardName, dto.districtName, dto.provinceName]
+      .filter(Boolean)
+      .join(", ");
 
     const online = isOnlineGateway(dto.paymentMethod);
     const expiresAt = online ? new Date(Date.now() + ONLINE_PAYMENT_TTL_MINUTES * 60_000) : null;
+    const coupon = pricing.couponEntity;
 
-    // 3. Tạo đơn trong một transaction (giữ suất sale, mã đơn, lịch sử, payment, xoá giỏ)
+    // 2. Tạo đơn trong một transaction (giữ suất sale, trừ tồn, mã đơn, lịch sử, payment, coupon, xoá giỏ)
     let created;
     try {
       created = await this.orderRepo.createOrder({
         userId,
-        shippingAddress: dto.shippingAddress,
+        shippingAddress,
         shippingPhone: dto.shippingPhone,
         paymentMethod: dto.paymentMethod,
         name: dto.name,
@@ -198,6 +237,31 @@ export class OrderService implements IOrderService {
         status: online ? OrderStatus.PENDING_PAYMENT : OrderStatus.PENDING,
         idempotencyKey,
         items: lines,
+        charges: {
+          shippingFee: pricing.shippingFee,
+          surcharge: pricing.surcharge,
+          discountAmount: pricing.discountAmount,
+          couponCode: coupon?.code ?? null,
+        },
+        details: {
+          deliveryDate: dateKeyToDate(dto.deliveryDate),
+          deliverySlot: dto.deliverySlot,
+          senderName,
+          senderPhone,
+          isAnonymous: dto.isAnonymous,
+          cardMessage: dto.cardMessage || null,
+          callBeforeDelivery: dto.callBeforeDelivery,
+          provinceCode: dto.provinceCode,
+          provinceName: dto.provinceName,
+          districtCode: dto.districtCode,
+          districtName: dto.districtName,
+          wardCode: dto.wardCode,
+          wardName: dto.wardName,
+          streetDetail: dto.streetDetail,
+        },
+        afterCreate: coupon
+          ? (tx, orderId) => this.couponService.redeem(tx, coupon, userId, orderId, pricing.discountAmount)
+          : undefined,
         payment: {
           gateway: dto.paymentMethod,
           buildTxnRef: (orderCode) => this.buildTxnRef(dto.paymentMethod, orderCode, 1),
@@ -207,6 +271,7 @@ export class OrderService implements IOrderService {
         actor: { type: "CUSTOMER", id: userId },
       });
     } catch (error: any) {
+      if (error instanceof OutOfStockError) throw new AppError(error.message, 409);
       // Hai request song song cùng khoá → request thứ hai nhận lại đơn của request thứ nhất
       if (error?.code === "P2002" && idempotencyKey) {
         const existing = await this.orderRepo.findByIdempotencyKey(userId, idempotencyKey);
@@ -525,7 +590,18 @@ export class OrderService implements IOrderService {
       if (codPayment) await this.orderRepo.markPaymentSuccess(codPayment.id, {});
     }
 
+    if (status === OrderStatus.COMPLETED) {
+      await this.orderRepo.incrementSoldCount(orderId).catch((e) => logger.warn(`[Order] incrementSoldCount: ${e.message}`));
+      await deleteCacheByPattern("products:list:*").catch(() => null);
+    }
+
     await this.afterStatusChanged(updated, status);
+    return OrderResponseDto.from(updated);
+  }
+
+  async updateInternalNote(orderId: string, note: string | null): Promise<OrderResponseDto> {
+    const updated = await this.orderRepo.updateInternalNote(orderId, note?.trim() ? note.trim() : null);
+    if (!updated) throw new AppError("Không tìm thấy đơn hàng", 404);
     return OrderResponseDto.from(updated);
   }
 
@@ -696,13 +772,6 @@ export class OrderService implements IOrderService {
     return { order: OrderResponseDto.from(existing), paymentUrl, saleFallbackProductIds: [], reused: true };
   }
 
-  private assertCartItemsAvailable(items: any[]) {
-    const unavailable = items.filter((item) => item.product.deletedAt || item.product.status !== "active");
-    if (unavailable.length > 0) {
-      const names = unavailable.map((i) => i.product.name).join(", ");
-      throw new AppError(`Sản phẩm không còn bán: ${names}. Vui lòng xoá khỏi giỏ hàng trước khi đặt.`, 400);
-    }
-  }
 
   private async cancelInternal(order: OrderWithRelations, actor: TransitionActor, reason: string): Promise<OrderWithRelations> {
     const wasPaid = order.paymentStatus === PaymentStatus.PAID;
@@ -721,8 +790,11 @@ export class OrderService implements IOrderService {
       throw error;
     }
 
-    // Hoàn suất flash sale, đóng giao dịch đang chờ
+    // Hoàn suất flash sale, tồn kho, lượt dùng mã giảm giá; đóng giao dịch đang chờ
     await this.orderRepo.releaseSaleQuota(order.id).catch((e) => logger.warn(`[Order] releaseSaleQuota: ${e.message}`));
+    await this.orderRepo.restoreStock(order.id).catch((e) => logger.warn(`[Order] restoreStock: ${e.message}`));
+    await this.couponService.release(order.id).catch((e) => logger.warn(`[Order] coupon release: ${e.message}`));
+    await deleteCacheByPattern("products:list:*").catch(() => null);
     await this.orderRepo.expirePendingPayments(order.id).catch(() => null);
     if (wasPaid) {
       for (const p of order.payments) {

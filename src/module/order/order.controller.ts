@@ -18,6 +18,20 @@ const actorOf = (req: Request): TransitionActor => ({
   id: req.user?.userId ?? null,
 });
 
+// [POST] /api/v1/orders/preview - Xem trước tiền (tạm tính, phí giao, phụ thu, mã giảm giá)
+export const preview = asyncHandler(async (req: Request, res: Response) => {
+  const userId = getUserId(req);
+  const data = await orderService.preview(userId, req.body);
+  res.setHeader("Cache-Control", "no-store");
+  return res.status(200).json(ApiResponse.success(data));
+});
+
+// [PATCH] /api/v1/orders/:id/internal-note - Ghi chú nội bộ (nhân viên)
+export const updateInternalNote = asyncHandler(async (req: Request, res: Response) => {
+  const data = await orderService.updateInternalNote(req.params.id as string, req.body.internalNote ?? null);
+  return res.status(200).json(ApiResponse.success(data, "Đã lưu ghi chú nội bộ"));
+});
+
 // [POST] /api/v1/orders - Đặt hàng (đồng bộ, mọi phương thức)
 export const checkout = asyncHandler(async (req: Request, res: Response) => {
   const userId = getUserId(req);
@@ -71,6 +85,8 @@ export const getMyOrders = asyncHandler(async (req: Request, res: Response) => {
 export const getOrderDetail = asyncHandler(async (req: Request, res: Response) => {
   const userId = getUserId(req);
   const data = await orderService.findById(req.params.id as string, userId, req.user?.role);
+  // Ghi chú nội bộ chỉ dành cho nhân viên
+  if (req.user?.role !== "ADMIN" && req.user?.role !== "STAFF") delete data.internalNote;
   return res.status(200).json(ApiResponse.success(data));
 });
 
