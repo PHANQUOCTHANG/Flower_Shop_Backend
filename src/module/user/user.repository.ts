@@ -35,6 +35,8 @@ export class UserRepository implements IUserRepository {
     const where: Prisma.UserWhereInput = {
       deletedAt: null, // Chỉ lấy user chưa bị xóa mềm
       ...((query as any).role && { role: (query as any).role }),
+      ...((query as any).status === "blocked" && { blockedAt: { not: null } }),
+      ...((query as any).status === "active" && { blockedAt: null }),
       ...(query.search && {
         OR: [
           {

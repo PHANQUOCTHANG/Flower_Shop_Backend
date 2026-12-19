@@ -37,7 +37,9 @@ export const CreateUserSchema = z
     avatar: userFields.avatar.optional(),
   })
   .superRefine((data, ctx) => {
-    if (data.provider === AuthProvider.LOCAL && !data.password) {
+    // Nhân viên (ADMIN/STAFF) tự đặt mật khẩu qua email mời; khách tạo tay cần mật khẩu
+    const isStaff = data.role === UserRole.ADMIN || data.role === UserRole.STAFF;
+    if (data.provider === AuthProvider.LOCAL && !data.password && !isStaff) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Mật khẩu bắt buộc khi đăng ký bằng email",
@@ -45,6 +47,17 @@ export const CreateUserSchema = z
       });
     }
   });
+
+// Khoá / mở khoá tài khoản (kèm lý do, thu hồi phiên)
+export const BlockUserSchema = z.object({
+  blocked: z.boolean(),
+  reason: z.string().trim().max(500).optional(),
+});
+
+// Ghi chú nội bộ về khách
+export const CustomerNoteSchema = z.object({
+  internalNote: z.string().trim().max(2000),
+});
 
 // Admin cập nhật người dùng — chỉ các trường gửi lên mới được đổi
 export const UpdateUserSchema = z

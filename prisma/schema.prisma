@@ -53,6 +53,8 @@ model User {
   emailVerified Boolean      @default(false) @map("email_verified")
   blockedAt     DateTime?    @map("blocked_at") @db.Timestamptz
   blockedReason String?      @map("blocked_reason") @db.Text
+  // Ghi chú nội bộ của nhân viên về khách (khách không thấy)
+  internalNote  String?      @map("internal_note") @db.Text
 
   lastLogin DateTime? @map("last_login") @db.Timestamptz
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
@@ -69,6 +71,7 @@ model User {
   adminChats    Chat[]         @relation("AdminChats")
   messages      Message[]
   wishlists     Wishlist[]
+  activityLogReads ActivityLogRead[]
 
   // --- Index hiện tại của bạn ---
   @@index([deletedAt])
@@ -562,16 +565,40 @@ model Address {
 
 model ActivityLog {
   id        String   @id @default(uuid())
-  type      String   @db.VarChar(50) // "ORDER_CREATED"
+  type      String   @db.VarChar(50) // "ORDER_CREATED", "PRODUCT_UPDATED", ...
   message   String   @db.Text
-  data      Json? // Optional JSON payload for the activity
+  data      Json? // Payload tuỳ loại (diff, orderCode, ...)
+  // Giữ để tương thích; trạng thái đã đọc thật nằm ở ActivityLogRead (theo từng nhân viên)
   isRead    Boolean  @default(false) @map("is_read")
+  // Ai làm (null = hệ thống / khách)
+  actorId   String?  @map("actor_id")
+  actorType String   @default("SYSTEM") @map("actor_type") @db.VarChar(20) // CUSTOMER | ADMIN | SYSTEM
+  // Đối tượng liên quan để bấm vào mở được
+  entityType String? @map("entity_type") @db.VarChar(30) // order | product | campaign | coupon | user | setting | category
+  entityId   String? @map("entity_id")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  reads ActivityLogRead[]
 
   @@index([type])
   @@index([isRead])
   @@index([createdAt])
+  @@index([actorId])
+  @@index([entityType, entityId])
   @@map("activity_logs")
+}
+
+model ActivityLogRead {
+  logId  String   @map("log_id")
+  userId String   @map("user_id")
+  readAt DateTime @default(now()) @map("read_at") @db.Timestamptz
+
+  log  ActivityLog @relation(fields: [logId], references: [id], onDelete: Cascade)
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([logId, userId])
+  @@index([userId])
+  @@map("activity_log_reads")
 }
 
 model SystemSetting {

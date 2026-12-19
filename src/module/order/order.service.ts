@@ -7,6 +7,8 @@ import {
   TransitionConflictError,
   OutOfStockError,
   DashboardStats,
+  OrderSummary,
+  CustomerSummary,
 } from "./order.repository";
 import { ICartRepository } from "../cart/cart.repository";
 import { OrderResponseDto } from "./order.response";
@@ -126,8 +128,15 @@ export interface IOrderService {
   updateInternalNote(orderId: string, note: string | null): Promise<OrderResponseDto>;
   updateOrderItemReviewStatus(orderId: string, productId: string, isReview: boolean): Promise<any>;
   findAllCustomers(query: any): Promise<any>;
+  getCustomerSummary(userId: string): Promise<Omit<CustomerSummary, "recentOrders"> & { recentOrders: OrderResponseDto[] }>;
+  getSummary(): Promise<OrderSummary>;
+  // CSV (BOM UTF-8) theo cùng bộ lọc danh sách, tối đa 5.000 dòng
+  exportCsv(query: OrderQuery): Promise<string>;
   getDashboardStats(): Promise<DashboardStats>;
 }
+
+const EXPORT_LIMIT = 5000;
+const csvCell = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
 
 export class OrderService implements IOrderService {
   private readonly CACHE_KEY = "orders";
@@ -595,6 +604,16 @@ export class OrderService implements IOrderService {
       await deleteCacheByPattern("products:list:*").catch(() => null);
     }
 
+    await this.activityLogService.record({
+      type: "ORDER_STATUS_CHANGED",
+      message: `Đơn ${updated.orderCode}: ${ORDER_STATUS_LABELS[current.status]} → ${ORDER_STATUS_LABELS[status]}`,
+      actorId: actor.id ?? null,
+      actorType: actor.type,
+      entityType: "order",
+      entityId: updated.id,
+      data: { orderId: updated.id, orderCode: updated.orderCode, from: current.status, to: status },
+    });
+
     await this.afterStatusChanged(updated, status);
     return OrderResponseDto.from(updated);
   }
@@ -646,6 +665,15 @@ export class OrderService implements IOrderService {
         actor,
         reason: `Đã nhận tiền${dto.note ? `: ${dto.note}` : ""}`,
       });
+      await this.activityLogService.record({
+        type: "PAYMENT_MARKED_PAID",
+        message: `Ghi nhận đã thu ${Number(order.totalPrice).toLocaleString("vi-VN")}đ cho đơn ${order.orderCode}${dto.note ? ` — ${dto.note}` : ""}`,
+        actorId: actor.id ?? null,
+        actorType: actor.type,
+        entityType: "order",
+        entityId: order.id,
+        data: { orderId: order.id, orderCode: order.orderCode, amount: Number(order.totalPrice) },
+      });
     } else {
       if (order.paymentStatus !== PaymentStatus.REFUND_PENDING) {
         throw new AppError("Chỉ đánh dấu đã hoàn tiền cho đơn đang chờ hoàn tiền", 400);
@@ -662,6 +690,15 @@ export class OrderService implements IOrderService {
         toStatus: order.status,
         actor,
         reason: `Đã hoàn tiền cho khách${dto.note ? `: ${dto.note}` : ""}`,
+      });
+      await this.activityLogService.record({
+        type: "PAYMENT_REFUNDED",
+        message: `Đã hoàn tiền ${Number(order.totalPrice).toLocaleString("vi-VN")}đ cho đơn ${order.orderCode}${dto.note ? ` — ${dto.note}` : ""}`,
+        actorId: actor.id ?? null,
+        actorType: actor.type,
+        entityType: "order",
+        entityId: order.id,
+        data: { orderId: order.id, orderCode: order.orderCode, amount: Number(order.totalPrice) },
       });
       await this.notifications.sendOrderStatusEmail(order.id, "refunded");
     }
@@ -689,6 +726,51 @@ export class OrderService implements IOrderService {
     const result = await this.orderRepo.findAllCustomers(query);
     await setCache(cacheKey, result, this.CACHE_TTL_CUSTOMER_LIST);
     return result;
+  }
+
+  async getCustomerSummary(userId: string) {
+    const summary = await this.orderRepo.getCustomerSummary(userId);
+    if (!summary) throw new AppError("Không tìm thấy khách hàng", 404);
+    return { ...summary, recentOrders: OrderResponseDto.fromList(summary.recentOrders) };
+  }
+
+  async getSummary(): Promise<OrderSummary> {
+    return this.orderRepo.getSummary();
+  }
+
+  async exportCsv(query: OrderQuery): Promise<string> {
+    const orders = await this.orderRepo.findForExport(query, EXPORT_LIMIT);
+    const header = [
+      "Mã đơn", "Ngày đặt", "Trạng thái", "Thanh toán", "Phương thức", "Người nhận", "SĐT nhận", "Địa chỉ",
+      "Ngày giao", "Khung giờ", "Người đặt", "SĐT người đặt", "Sản phẩm", "Tạm tính", "Phí giao", "Phụ thu", "Giảm giá", "Mã giảm", "Tổng", "Ghi chú",
+    ];
+    const rows = orders.map((o) =>
+      [
+        o.orderCode,
+        new Date(o.createdAt).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" }),
+        ORDER_STATUS_LABELS[o.status] ?? o.status,
+        o.paymentStatus.toLowerCase(),
+        o.paymentMethod ?? "",
+        o.name ?? "",
+        o.shippingPhone ?? "",
+        o.shippingAddress ?? "",
+        o.deliveryDate ? new Date(o.deliveryDate).toISOString().slice(0, 10) : "",
+        o.deliverySlot ?? "",
+        o.senderName ?? o.user?.fullName ?? "",
+        o.senderPhone ?? "",
+        o.items.map((i) => `${i.productName ?? i.product?.name ?? "SP"} x${i.quantity}`).join("; "),
+        Number(o.subtotal),
+        Number(o.shippingFee),
+        Number(o.surcharge),
+        Number(o.discountAmount),
+        o.couponCode ?? "",
+        Number(o.totalPrice),
+        o.note ?? "",
+      ]
+        .map(csvCell)
+        .join(","),
+    );
+    return "﻿" + [header.map(csvCell).join(","), ...rows].join("\r\n");
   }
 
   async getDashboardStats(): Promise<DashboardStats> {
@@ -804,11 +886,12 @@ export class OrderService implements IOrderService {
 
     const who = actor.type === "CUSTOMER" ? "Khách hàng" : actor.type === "ADMIN" ? "Nhân viên" : "Hệ thống";
     const message = `${who} đã huỷ đơn ${updated.orderCode}${reason ? ` — ${reason}` : ""}${wasPaid ? " (cần hoàn tiền)" : ""}`;
-    await this.notifyAdmin(wasPaid ? "PAYMENT_REFUND_PENDING" : "ORDER_CANCELLED", message, {
-      orderId: updated.id,
-      orderCode: updated.orderCode,
-      totalPrice: Number(updated.totalPrice),
-    });
+    await this.notifyAdmin(
+      wasPaid ? "PAYMENT_REFUND_PENDING" : "ORDER_CANCELLED",
+      message,
+      { orderId: updated.id, orderCode: updated.orderCode, totalPrice: Number(updated.totalPrice), reason },
+      actor,
+    );
 
     try {
       getIO().to("chat:admin").emit("order:cancelled", {
@@ -869,12 +952,16 @@ export class OrderService implements IOrderService {
     await this.notifications.sendOrderConfirmationEmail(order.id);
   }
 
-  private async notifyAdmin(type: string, message: string, data: Record<string, unknown>) {
-    try {
-      await this.activityLogService.create({ type, message, data });
-    } catch (error: any) {
-      logger.warn(`[Order] Không ghi được activity log (${type}): ${error.message}`);
-    }
+  private async notifyAdmin(type: string, message: string, data: Record<string, unknown>, actor: TransitionActor = { type: "SYSTEM" }) {
+    await this.activityLogService.record({
+      type,
+      message,
+      data,
+      actorId: actor.id ?? null,
+      actorType: actor.type,
+      entityType: "order",
+      entityId: typeof data.orderId === "string" ? data.orderId : null,
+    });
   }
 
   private emitToUser(userId: string, event: string, payload: Record<string, unknown>) {

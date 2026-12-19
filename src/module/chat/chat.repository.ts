@@ -17,9 +17,18 @@ export interface IChatRepository {
     mediaSize?: number;
   }): Promise<Message>;
   getMessages(chatId: string, query: any): Promise<any>;
-  findAll(query: BaseQuery): Promise<any>;
+  findAll(query: ChatListQuery): Promise<any>;
   findById(chatId: string): Promise<Chat | null>;
-  markMessagesAsRead(chatId: string): Promise<void>;
+  // readerRole "admin": đánh dấu tin của khách đã đọc; "user": tin của nhân viên đã đọc
+  markMessagesAsRead(chatId: string, readerRole?: "admin" | "user"): Promise<number>;
+  updateChat(chatId: string, data: { status?: string; adminId?: string | null }): Promise<Chat>;
+  countUnreadForUser(userId: string): Promise<number>;
+}
+
+export interface ChatListQuery extends BaseQuery {
+  status?: "open" | "closed";
+  assignedTo?: string;
+  unreadOnly?: boolean;
 }
 
 export class ChatRepository implements IChatRepository {
@@ -72,49 +81,55 @@ export class ChatRepository implements IChatRepository {
     });
   }
 
+  // Tin nhắn: cursor (createdAt của tin cũ nhất đã có) để tải thêm; không có cursor →
+  // trang đầu. Trả về trang mới nhất → cũ hơn, đảo lại theo thời gian cho client.
   async getMessages(chatId: string, query: any) {
     const limit = Math.min(Number(query.limit) || 20, 100);
-    const page = Math.max(Number(query.page) || 1, 1);
-    const cursor = query.cursor;
+    const cursor = query.cursor ? new Date(String(query.cursor)) : null;
+    const validCursor = cursor && !Number.isNaN(cursor.getTime()) ? cursor : null;
 
-    const messages = await this.prisma.message.findMany({
-      where: {
-        chatId,
-        ...(cursor && {
-          createdAt: { lt: new Date(cursor) },
-        }),
-      },
-      orderBy: { createdAt: "desc" },
-      take: limit,
-      skip: cursor ? 0 : (page - 1) * limit,
-    });
+    const [messages, total] = await Promise.all([
+      this.prisma.message.findMany({
+        where: { chatId, ...(validCursor && { createdAt: { lt: validCursor } }) },
+        orderBy: { createdAt: "desc" },
+        take: limit + 1, // lấy dư 1 để biết còn nữa không
+      }),
+      this.prisma.message.count({ where: { chatId } }),
+    ]);
 
-    const total = await this.prisma.message.count({ where: { chatId } });
-    const totalPages = Math.ceil(total / limit);
+    const hasMore = messages.length > limit;
+    const pageItems = hasMore ? messages.slice(0, limit) : messages;
+    const oldest = pageItems[pageItems.length - 1];
 
     return {
-      data: messages.reverse(),
-      nextCursor: messages.length
-        ? messages[messages.length - 1].createdAt
-        : null,
-      hasMore: messages.length === limit && page < totalPages,
-      meta: { total, page, limit, totalPages },
+      data: [...pageItems].reverse(),
+      nextCursor: hasMore && oldest ? oldest.createdAt.toISOString() : null,
+      hasMore,
+      total,
+      limit,
     };
   }
 
-  async findAll(query: BaseQuery) {
+  async findAll(query: ChatListQuery) {
     const page = Math.max(Number(query.page) || 1, 1);
-    const limit = 10;
+    const limit = Math.min(Number(query.limit) || 20, 50);
 
     const where: any = {
       messages: { some: {} },
       kind: "SHOP", // Hội thoại AI không vào inbox nhân viên
+      ...(query.status && { status: query.status }),
+      ...(query.assignedTo && { adminId: query.assignedTo }),
+      ...(query.unreadOnly && { messages: { some: { senderRole: "user", isRead: false } } }),
     };
 
     if (query.search) {
       const normalizedSearch = getSearchPattern(query.search);
       where.user = {
-        fullName: { contains: normalizedSearch, mode: "insensitive" },
+        OR: [
+          { fullName: { contains: normalizedSearch, mode: "insensitive" } },
+          { email: { contains: query.search, mode: "insensitive" } },
+          { phone: { contains: query.search } },
+        ],
       };
     }
 
@@ -124,8 +139,11 @@ export class ChatRepository implements IChatRepository {
         skip: (page - 1) * limit,
         take: limit,
         include: {
-          user: { select: { fullName: true } },
+          user: { select: { id: true, fullName: true, avatar: true, email: true } },
+          admin: { select: { id: true, fullName: true } },
           messages: { orderBy: { createdAt: "desc" }, take: 1 },
+          // Số tin của khách chưa đọc
+          _count: { select: { messages: { where: { senderRole: "user", isRead: false } } } },
         },
         orderBy: { lastMessageAt: "desc" },
       }),
@@ -133,25 +151,34 @@ export class ChatRepository implements IChatRepository {
     ]);
 
     return {
-      data,
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
+      data: data.map(({ _count, ...chat }) => ({ ...chat, unreadCount: _count.messages })),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
     };
   }
 
-  async markMessagesAsRead(chatId: string): Promise<void> {
-    await this.prisma.message.updateMany({
+  async markMessagesAsRead(chatId: string, readerRole: "admin" | "user" = "admin"): Promise<number> {
+    const result = await this.prisma.message.updateMany({
       where: {
         chatId,
-        // Chỉ đánh dấu đã đọc cho tin nhắn của user (không phải admin hay AI)
-        senderRole: { notIn: ["admin", "ai"] },
         isRead: false,
+        // Nhân viên đọc → tin của khách; khách đọc → tin của nhân viên/AI
+        senderRole: readerRole === "admin" ? { notIn: ["admin", "ai"] } : { in: ["admin", "ai"] },
       },
       data: { isRead: true },
+    });
+    return result.count;
+  }
+
+  async updateChat(chatId: string, data: { status?: string; adminId?: string | null }): Promise<Chat> {
+    return this.prisma.chat.update({ where: { id: chatId }, data });
+  }
+
+  async countUnreadForUser(userId: string): Promise<number> {
+    return this.prisma.message.count({
+      where: { isRead: false, senderRole: "admin", chat: { userId, kind: "SHOP" } },
     });
   }
 }

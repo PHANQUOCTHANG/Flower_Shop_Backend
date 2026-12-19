@@ -29,7 +29,8 @@ interface AuthResult {
 export interface IAuthService {
   register(dto: RegisterRequest): Promise<{ message: string }>;
   verifyRegistration(email: string, otp: string): Promise<AuthResponseDto>;
-  login(dto: LoginRequest, userAgent?: string | null): Promise<AuthResponseDto>;
+  // requireStaff = true: chỉ ADMIN/STAFF (trang đăng nhập quản trị)
+  login(dto: LoginRequest, userAgent?: string | null, requireStaff?: boolean): Promise<AuthResponseDto>;
   loginWithGoogle(idToken: string, userAgent?: string | null): Promise<AuthResponseDto>;
   refresh(refreshToken: string, userAgent?: string | null): Promise<AuthResponseDto>;
   logout(refreshToken: string, accessToken?: string): Promise<void>;
@@ -131,9 +132,13 @@ export class AuthService implements IAuthService {
     return this.toAuthResponse(await this.generateAuthResult(activated, false));
   }
 
-  async login(dto: LoginRequest, userAgent?: string | null): Promise<AuthResponseDto> {
+  async login(dto: LoginRequest, userAgent?: string | null, requireStaff = false): Promise<AuthResponseDto> {
     const user = await this.userRepo.findByEmail(dto.email);
     if (!user || !user.password) {
+      // Nhân viên mới chưa đặt mật khẩu → hướng dẫn rõ thay vì "sai mật khẩu"
+      if (user && !user.password && requireStaff && (user.role === "ADMIN" || user.role === "STAFF")) {
+        throw new AppError("Tài khoản chưa đặt mật khẩu. Vui lòng dùng Quên mật khẩu để tạo mật khẩu.", 401);
+      }
       throw new AppError("Email hoặc mật khẩu không chính xác", 401);
     }
 
@@ -144,8 +149,8 @@ export class AuthService implements IAuthService {
 
     assertUserCanLogin(user);
 
-    // Trang đăng nhập admin có thể yêu cầu vai trò quản trị
-    if (dto.role && dto.role !== "CUSTOMER" && user.role === "CUSTOMER") {
+    // Trang đăng nhập admin chỉ chấp nhận vai trò quản trị — kiểm trước khi phát token
+    if ((requireStaff || (dto.role && dto.role !== "CUSTOMER")) && user.role === "CUSTOMER") {
       throw new AppError("Tài khoản này không có quyền truy cập trang quản trị", 403);
     }
 

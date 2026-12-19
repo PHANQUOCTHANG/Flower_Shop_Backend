@@ -4,6 +4,7 @@ import { ApiResponse } from "@/utils/apiResponse";
 import asyncHandler from "@/utils/asyncHandler";
 import { getUserId } from "@/helpers/getUserId";
 import { BaseQuery, normalizeQuery } from "@/utils/query";
+import { firstString } from "@/utils/validation";
 
 // [POST] /api/v1/chats/me/messages
 export const userSendMessage = asyncHandler(
@@ -44,14 +45,34 @@ export const adminSendMessage = asyncHandler(
   },
 );
 
-// [GET] /api/v1/chats/admin/list
+// [GET] /api/v1/chats/admin/list?status=open|closed&assignedTo=me|<id>&unreadOnly=true&limit=
 export const getAdminChatList = asyncHandler(
   async (req: Request, res: Response) => {
-    const query: BaseQuery = normalizeQuery(req.query);
-    const result = await chatService.getAdminChatList(query);
+    const base: BaseQuery = normalizeQuery(req.query);
+    const status = firstString(req.query.status);
+    const assignedTo = firstString(req.query.assignedTo);
+    const result = await chatService.getAdminChatList({
+      ...base,
+      limit: Math.min(Number(firstString(req.query.limit)) || 20, 50),
+      status: status === "open" || status === "closed" ? status : undefined,
+      assignedTo: assignedTo === "me" ? getUserId(req) : assignedTo,
+      unreadOnly: firstString(req.query.unreadOnly) === "true",
+    });
     return res.status(200).json(ApiResponse.paginate(result));
   },
 );
+
+// [PATCH] /api/v1/chats/:id — nhận phụ trách / đóng / mở lại
+export const updateChat = asyncHandler(async (req: Request, res: Response) => {
+  const data = await chatService.updateChat(req.params.id as string, getUserId(req), req.body);
+  return res.status(200).json(ApiResponse.success(data, "Đã cập nhật hội thoại"));
+});
+
+// [PATCH] /api/v1/chats/me/read — khách đánh dấu đã đọc tin của nhân viên
+export const userMarkAsRead = asyncHandler(async (req: Request, res: Response) => {
+  await chatService.userMarkAsRead(getUserId(req));
+  return res.status(200).json(ApiResponse.success(null, "Đã đánh dấu đã đọc"));
+});
 
 // [GET] /api/v1/chats/:id/messages
 export const getChatHistory = asyncHandler(

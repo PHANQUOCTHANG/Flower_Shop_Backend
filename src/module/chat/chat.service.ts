@@ -1,9 +1,9 @@
 import AppError from "@/utils/appError";
-import { IChatRepository } from "./chat.repository";
+import { IChatRepository, ChatListQuery } from "./chat.repository";
+import { UpdateChatDto } from "./chat.request";
 import { MessageResponseDto, ChatResponseDto } from "./chat.response";
 import { getIO } from "@/config/socket";
 import { getCache, setCache, deleteCacheByPattern } from "@/utils/cache";
-import { BaseQuery } from "@/utils/query";
 import { AIService } from "@/module/chat/ai.service";
 import { PrismaClient } from "@prisma/client";
 
@@ -17,12 +17,17 @@ export interface IChatService {
     chatId: string,
     dto: { content?: string; mediaUrl?: string; mediaPublicId?: string; mediaType?: string; mediaName?: string; mediaSize?: number },
   ): Promise<MessageResponseDto>;
-  getAdminChatList(query: BaseQuery): Promise<any>;
+  getAdminChatList(query: ChatListQuery): Promise<any>;
   // Ném 404 nếu người gọi không phải chủ hội thoại và không phải ADMIN/STAFF
   assertChatAccess(chatId: string, userId: string, role?: string): Promise<void>;
   getChatHistory(chatId: string, query: any, userId: string, role?: string): Promise<any>;
   getMyChat(userId: string): Promise<ChatResponseDto>;
+  // Nhân viên đọc hội thoại (tin của khách → đã đọc)
   markAsRead(chatId: string): Promise<void>;
+  // Khách đọc hội thoại của mình (tin của nhân viên → đã đọc)
+  userMarkAsRead(userId: string): Promise<void>;
+  // Nhận phụ trách / đóng / mở lại
+  updateChat(chatId: string, adminId: string, dto: UpdateChatDto): Promise<ChatResponseDto>;
   userSendMessageToAI(
     userId: string,
     dto: { content?: string; mediaUrl?: string; mediaPublicId?: string; mediaType?: string; mediaName?: string; mediaSize?: number },
@@ -122,7 +127,7 @@ export class ChatService implements IChatService {
     return response;
   }
 
-  async getAdminChatList(query: BaseQuery) {
+  async getAdminChatList(query: ChatListQuery) {
     const cacheKey = `${this.CACHE_KEY}:admin:${JSON.stringify(query)}`;
     const cached = await getCache<any>(cacheKey);
     if (cached) return cached;
@@ -133,8 +138,33 @@ export class ChatService implements IChatService {
       data: ChatResponseDto.fromList(result.data),
     };
 
-    await setCache(cacheKey, response, 60);
+    await setCache(cacheKey, response, 30);
     return response;
+  }
+
+  async updateChat(chatId: string, adminId: string, dto: UpdateChatDto): Promise<ChatResponseDto> {
+    const chat = await this.chatRepo.findById(chatId);
+    if (!chat) throw new AppError("Cuộc hội thoại không tồn tại", 404);
+
+    const data: { status?: string; adminId?: string | null } = {};
+    if (dto.assignToMe) data.adminId = adminId;
+    if (dto.status) data.status = dto.status;
+
+    const updated = await this.chatRepo.updateChat(chatId, data);
+    await deleteCacheByPattern(`${this.CACHE_KEY}:admin:*`);
+
+    try {
+      getIO().to("chat:admin").emit("chat:updated", { chatId, status: updated.status, adminId: updated.adminId });
+      if (dto.status) getIO().to(`user:${chat.userId}`).emit("chat:status", { chatId, status: updated.status });
+    } catch {
+      /* socket không khả dụng */
+    }
+    return ChatResponseDto.from(updated);
+  }
+
+  async userMarkAsRead(userId: string): Promise<void> {
+    const chat = await this.chatRepo.getOrCreateChat(userId);
+    await this.chatRepo.markMessagesAsRead(chat.id, "user");
   }
 
   async assertChatAccess(chatId: string, userId: string, role?: string): Promise<void> {
@@ -163,9 +193,16 @@ export class ChatService implements IChatService {
   }
 
   async markAsRead(chatId: string): Promise<void> {
-    await this.chatRepo.markMessagesAsRead(chatId);
-    // Chỉ xóa admin list cache — không có history cache để xóa
-    await deleteCacheByPattern(`${this.CACHE_KEY}:admin:*`);
+    const count = await this.chatRepo.markMessagesAsRead(chatId, "admin");
+    if (count > 0) {
+      await deleteCacheByPattern(`${this.CACHE_KEY}:admin:*`);
+      try {
+        // Cho các nhân viên khác cập nhật huy hiệu chưa đọc
+        getIO().to("chat:admin").emit("chat:read", { chatId });
+      } catch {
+        /* socket không khả dụng */
+      }
+    }
   }
 
   async userSendMessageToAI(

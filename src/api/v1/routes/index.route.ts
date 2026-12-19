@@ -19,6 +19,7 @@ import deliveryRoute from "@/module/delivery/delivery.route";
 import shippingRoute from "@/module/shipping/shipping.route";
 import locationRoute from "@/module/location/location.route";
 import couponRoute from "@/module/coupon/coupon.route";
+import reportRoute from "@/module/report/report.route";
 
 
 const clientRoute = (app: Application) => {
@@ -43,6 +44,8 @@ const clientRoute = (app: Application) => {
   app.use(path + "/shipping", shippingRoute);
   app.use(path + "/locations", locationRoute);
   app.use(path + "/coupons", couponRoute);
+  // GĐ4
+  app.use(path + "/reports", reportRoute);
 };
 
 export default clientRoute;

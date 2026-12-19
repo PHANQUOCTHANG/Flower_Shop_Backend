@@ -28,7 +28,24 @@ export interface ICampaignRepository {
   // Cron: tự động chuyển trạng thái theo thời gian
   activateDueCampaigns(): Promise<number>;
   endExpiredCampaigns(): Promise<number>;
+  // Giá hiện tại của các sản phẩm (để server tự tính salePrice)
+  getProductPrices(productIds: string[]): Promise<Map<string, { name: string; price: number }>>;
+  // Sản phẩm đã thuộc chiến dịch khác có thời gian chồng lấn
+  findOverlapping(
+    productIds: string[],
+    start: Date,
+    end: Date,
+    excludeCampaignId?: string,
+  ): Promise<{ productId: string; campaignName: string }[]>;
+  // Giá sản phẩm đổi → tính lại salePrice ở mọi chiến dịch chưa kết thúc
+  recomputeSalePricesForProduct(productId: string, newPrice: number): Promise<number>;
 }
+
+// Giá sale = giá gốc trừ % hoặc số tiền cố định, không âm, làm tròn đồng
+export const computeSalePrice = (price: number, discountType: string, discountValue: number): number => {
+  const sale = discountType === "PERCENTAGE" ? price * (1 - discountValue / 100) : price - discountValue;
+  return Math.max(0, Math.round(sale));
+};
 
 const itemDetailInclude = {
   items: {
@@ -40,8 +57,59 @@ const itemDetailInclude = {
   },
 };
 
+// Service luôn tính salePrice trước khi lưu — thiếu là lỗi lập trình, không âm thầm ghi 0
+const requireSalePrice = (item: { productId: string; salePrice?: number }): number => {
+  if (item.salePrice === undefined) throw new Error(`Thiếu salePrice cho sản phẩm ${item.productId}`);
+  return item.salePrice;
+};
+
 export class CampaignRepository implements ICampaignRepository {
   constructor(private readonly prisma: PrismaClient) {}
+
+  async getProductPrices(productIds: string[]): Promise<Map<string, { name: string; price: number }>> {
+    if (productIds.length === 0) return new Map();
+    const rows = await this.prisma.product.findMany({
+      where: { id: { in: productIds }, deletedAt: null },
+      select: { id: true, name: true, price: true },
+    });
+    return new Map(rows.map((r) => [r.id, { name: r.name, price: Number(r.price) }]));
+  }
+
+  async findOverlapping(productIds: string[], start: Date, end: Date, excludeCampaignId?: string) {
+    if (productIds.length === 0) return [];
+    const rows = await this.prisma.saleCampaignItem.findMany({
+      where: {
+        productId: { in: productIds },
+        campaign: {
+          deletedAt: null,
+          isActive: true,
+          status: { not: "ENDED" },
+          startDate: { lt: end },
+          endDate: { gt: start },
+          ...(excludeCampaignId && { id: { not: excludeCampaignId } }),
+        },
+      },
+      select: { productId: true, campaign: { select: { name: true } } },
+    });
+    return rows.map((r) => ({ productId: r.productId, campaignName: r.campaign.name }));
+  }
+
+  async recomputeSalePricesForProduct(productId: string, newPrice: number): Promise<number> {
+    const items = await this.prisma.saleCampaignItem.findMany({
+      where: { productId, campaign: { deletedAt: null, status: { not: "ENDED" } } },
+      select: { id: true, discountType: true, discountValue: true },
+    });
+    if (items.length === 0) return 0;
+    await this.prisma.$transaction(
+      items.map((it) =>
+        this.prisma.saleCampaignItem.update({
+          where: { id: it.id },
+          data: { salePrice: computeSalePrice(newPrice, it.discountType, Number(it.discountValue)) },
+        }),
+      ),
+    );
+    return items.length;
+  }
 
   async create(data: CreateCampaignDto) {
     const { items, ...campaignData } = data;
@@ -54,7 +122,7 @@ export class CampaignRepository implements ICampaignRepository {
                 productId: item.productId,
                 discountValue: item.discountValue,
                 discountType: item.discountType,
-                salePrice: item.salePrice,
+                salePrice: requireSalePrice(item),
                 limitQuantity: item.limitQuantity,
               })),
             }
@@ -138,7 +206,7 @@ export class CampaignRepository implements ICampaignRepository {
             data: {
               discountValue: item.discountValue,
               discountType: item.discountType,
-              salePrice: item.salePrice,
+              salePrice: requireSalePrice(item),
               limitQuantity: item.limitQuantity,
             },
           });
@@ -149,7 +217,7 @@ export class CampaignRepository implements ICampaignRepository {
               productId: item.productId,
               discountValue: item.discountValue,
               discountType: item.discountType,
-              salePrice: item.salePrice,
+              salePrice: requireSalePrice(item),
               limitQuantity: item.limitQuantity,
             },
           });

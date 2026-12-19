@@ -1,6 +1,7 @@
 import { Router } from "express";
 import * as campaignController from "./campaign.controller";
-import { requireAuth, requireRole } from "@/middleware/auth.middleware";
+import { requireAuth } from "@/middleware/auth.middleware";
+import { requirePermission, PERMISSIONS } from "@/config/permissions";
 import validationMiddleware from "@/middleware/validate.middleware";
 import {
   CreateCampaignSchema,
@@ -21,7 +22,7 @@ router.get("/active", campaignController.getActiveCampaign);
 router.get("/active/items", campaignController.getActiveCampaignItems);
 
 // ─── Admin Routes (Cần auth + role ADMIN) ───────────────────────────────────
-router.use(requireAuth, requireRole("ADMIN"));
+router.use(requireAuth, requirePermission(PERMISSIONS.CAMPAIGN_WRITE));
 
 // GET /campaigns — Danh sách tất cả chiến dịch (phân trang/search/filter)
 router.get(

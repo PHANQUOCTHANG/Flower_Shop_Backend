@@ -11,11 +11,12 @@ import {
   InternalNoteSchema,
 } from "./order.request";
 import { checkoutRateLimiter } from "@/middleware/rateLimiter.middleware";
-import { requireRole } from "@/middleware/auth.middleware";
+import { requirePermission, PERMISSIONS } from "@/config/permissions";
 import { IdParamSchema } from "@/utils/validation";
 
 const router = Router();
-const STAFF = requireRole("ADMIN", "STAFF");
+const canView = requirePermission(PERMISSIONS.ORDER_VIEW);
+const canUpdate = requirePermission(PERMISSIONS.ORDER_UPDATE);
 
 // [POST] Xem trước tiền (CUSTOMER)
 router.post("/preview", validationMiddleware(PreviewOrderSchema), orderCtrl.preview);
@@ -24,13 +25,17 @@ router.post("/preview", validationMiddleware(PreviewOrderSchema), orderCtrl.prev
 router.post("/", checkoutRateLimiter, validationMiddleware(CheckoutSchema), orderCtrl.checkout);
 
 // [GET] Danh sách đơn hàng (ADMIN/STAFF)
-router.get("/", STAFF, orderCtrl.getAllOrders);
+router.get("/", canView, orderCtrl.getAllOrders);
+
+// [GET] Tổng quan đầu trang + xuất CSV (ADMIN/STAFF)
+router.get("/summary", canView, orderCtrl.getSummary);
+router.get("/export", canView, orderCtrl.exportOrders);
 
 // [GET] Thống kê dashboard (chỉ ADMIN)
-router.get("/dashboard", requireRole("ADMIN"), orderCtrl.getDashboard);
+router.get("/dashboard", requirePermission(PERMISSIONS.DASHBOARD_VIEW), orderCtrl.getDashboard);
 
-// [GET] Danh sách khách hàng (ADMIN/STAFF)
-router.get("/customers/list", STAFF, orderCtrl.getAllCustomers);
+// [GET] Danh sách khách hàng (ADMIN/STAFF) — giữ cho frontend cũ; bản mới ở /users/customers
+router.get("/customers/list", requirePermission(PERMISSIONS.CUSTOMER_VIEW), orderCtrl.getAllCustomers);
 
 // [GET] Lịch sử đơn hàng của người dùng đang đăng nhập
 router.get("/me", orderCtrl.getMyOrders);
@@ -47,7 +52,7 @@ router.get("/:id", validationMiddleware(IdParamSchema, "params"), orderCtrl.getO
 // [PATCH] Cập nhật trạng thái đơn hàng (ADMIN/STAFF)
 router.patch(
   "/:id",
-  STAFF,
+  canUpdate,
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(UpdateOrderStatusSchema),
   orderCtrl.updateOrderStatus,
@@ -64,7 +69,7 @@ router.patch(
 // [PATCH] Admin/Staff huỷ đơn kèm lý do
 router.patch(
   "/:id/admin-cancel",
-  STAFF,
+  canUpdate,
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(AdminCancelOrderSchema),
   orderCtrl.adminCancelOrder,
@@ -73,16 +78,16 @@ router.patch(
 // [PATCH] Ghi chú nội bộ (ADMIN/STAFF)
 router.patch(
   "/:id/internal-note",
-  STAFF,
+  canUpdate,
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(InternalNoteSchema),
   orderCtrl.updateInternalNote,
 );
 
-// [PATCH] Admin ghi nhận thanh toán / hoàn tiền (chỉ ADMIN)
+// [PATCH] Ghi nhận thanh toán / hoàn tiền (quyền riêng — mặc định chỉ ADMIN)
 router.patch(
   "/:id/payment",
-  requireRole("ADMIN"),
+  requirePermission(PERMISSIONS.ORDER_PAYMENT),
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(UpdatePaymentSchema),
   orderCtrl.updatePayment,

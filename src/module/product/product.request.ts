@@ -88,6 +88,8 @@ export const CreateProductSchema = z
 export const UpdateProductSchema = z
   .object({
     ...productFields,
+    // Admin chủ động đổi slug (không tự đổi khi sửa tên để không hỏng link đã chia sẻ)
+    slug: z.string().trim().min(2).max(255).regex(/^[a-z0-9-]+$/, "Slug chỉ gồm chữ thường, số và gạch ngang"),
     thumbnailEmpty: formBoolean,
     deletedImageIds: z.preprocess(toIdArray, z.array(z.string())),
     // Thứ tự cuối cùng của toàn bộ ảnh gallery (cũ lẫn mới) sau khi admin kéo-thả
@@ -105,6 +107,28 @@ export const UpdateProductSchema = z
 export const ProductIdParamSchema = z.object({
   id: z.string().uuid("ID sản phẩm phải là UUID hợp lệ"),
 });
+
+// Thao tác hàng loạt
+export const BulkProductSchema = z
+  .object({
+    ids: z.array(z.string().uuid()).min(1, "Chọn ít nhất một sản phẩm").max(200),
+    action: z.enum(["set_status", "set_available", "add_category", "remove_category", "soft_delete"]),
+    // set_status: "active" | "hidden" | "draft"; set_available: boolean; *_category: categoryId
+    value: z.union([z.string(), z.boolean()]).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.action === "set_status" && !["active", "hidden", "draft"].includes(String(data.value))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "Trạng thái không hợp lệ" });
+    }
+    if (data.action === "set_available" && typeof data.value !== "boolean") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "Giá trị còn hàng phải là true/false" });
+    }
+    if ((data.action === "add_category" || data.action === "remove_category") && !z.string().uuid().safeParse(data.value).success) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "ID danh mục không hợp lệ" });
+    }
+  });
+
+export type BulkProductDto = z.infer<typeof BulkProductSchema>;
 
 export type CreateProductDto = z.infer<typeof CreateProductSchema>;
 export type UpdateProductDto = z.infer<typeof UpdateProductSchema>;

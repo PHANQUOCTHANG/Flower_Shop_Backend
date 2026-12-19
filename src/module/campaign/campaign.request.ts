@@ -1,12 +1,19 @@
 import { z } from "zod";
 
-const campaignItemSchema = z.object({
-  productId: z.string().uuid("Product ID phải là UUID hợp lệ"),
-  discountValue: z.coerce.number().min(0, "Mức giảm giá không được âm"),
-  discountType: z.enum(["PERCENTAGE", "FIXED_AMOUNT"]).default("PERCENTAGE"),
-  salePrice: z.coerce.number().min(0, "Giá sale không được âm"),
-  limitQuantity: z.coerce.number().min(1, "Số lượng giới hạn tối thiểu 1").nullable().optional(),
-});
+// salePrice do SERVER tính từ giá sản phẩm + discountType/discountValue — client gửi lên bị bỏ qua
+const campaignItemSchema = z
+  .object({
+    productId: z.string().uuid("Product ID phải là UUID hợp lệ"),
+    discountValue: z.coerce.number().positive("Mức giảm phải lớn hơn 0"),
+    discountType: z.enum(["PERCENTAGE", "FIXED_AMOUNT"]).default("PERCENTAGE"),
+    salePrice: z.coerce.number().min(0).optional(),
+    limitQuantity: z.coerce.number().int("Số lượng giới hạn phải là số nguyên").min(1, "Số lượng giới hạn tối thiểu 1").nullable().optional(),
+  })
+  .superRefine((item, ctx) => {
+    if (item.discountType === "PERCENTAGE" && item.discountValue > 100) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["discountValue"], message: "Phần trăm giảm không được vượt 100" });
+    }
+  });
 
 const uniqueProductIdsRefinement = {
   check: (items: z.infer<typeof campaignItemSchema>[] | undefined) =>

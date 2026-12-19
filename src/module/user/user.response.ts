@@ -16,6 +16,8 @@ export class UserResponseDto {
   provider: AuthProvider;
   hasPassword: boolean;
   lastLogin: string | null;
+  // Ghi chú nội bộ của nhân viên về khách (chỉ API quản trị dùng)
+  internalNote: string | null;
   createdAt: string;
   updatedAt: string;
 
@@ -33,6 +35,7 @@ export class UserResponseDto {
     this.provider = user.provider;
     this.hasPassword = !!user.password;
     this.lastLogin = user.lastLogin?.toISOString() ?? null;
+    this.internalNote = user.internalNote ?? null;
     this.createdAt = user.createdAt.toISOString();
     this.updatedAt = user.updatedAt.toISOString();
   }

@@ -2,7 +2,10 @@ import slugify from "slugify";
 import AppError from "@/utils/appError";
 import { IProductRepository } from "./product.repository";
 import { ProductResponseDto } from "./product.response";
-import { CreateProductDto, UpdateProductDto } from "./product.request";
+import { CreateProductDto, UpdateProductDto, BulkProductDto } from "./product.request";
+import { ICampaignRepository } from "@/module/campaign/campaign.repository";
+import { IActivityLogService } from "@/module/activity-log/activity-log.service";
+import { Actor } from "@/utils/actor";
 import { ProductQuery } from "@/module/product/product.type";
 import { IImageService } from "@/module/product/image.service";
 import {
@@ -18,14 +21,18 @@ import { sanitizeProductHtml, stripHtml } from "@/utils/sanitizeHtml";
 import { ISalePricingService } from "@/module/campaign/sale-pricing.service";
 
 export interface IProductService {
-  create(dto: CreateProductDto): Promise<ProductResponseDto>;
+  create(dto: CreateProductDto, actor?: Actor): Promise<ProductResponseDto>;
   // isAdmin = true mới được lọc theo status nháp/ẩn; khách luôn chỉ thấy active
   findAll(query: ProductQuery, isAdmin?: boolean): Promise<any>;
   findById(id: string): Promise<ProductResponseDto>;
   // Trang công khai: chỉ trả sản phẩm đang bán
   findBySlug(slug: string, isAdmin?: boolean): Promise<ProductResponseDto>;
-  update(id: string, dto: UpdateProductDto): Promise<ProductResponseDto>;
-  delete(id: string): Promise<void>;
+  update(id: string, dto: UpdateProductDto, actor?: Actor): Promise<ProductResponseDto>;
+  delete(id: string, actor?: Actor): Promise<void>;
+  // Thao tác hàng loạt (đổi trạng thái, còn hàng, danh mục, xoá mềm)
+  bulkUpdate(dto: BulkProductDto, actor?: Actor): Promise<{ affected: number }>;
+  // Nhân bản thành bản nháp (không sao chép ảnh — admin tải ảnh mới)
+  duplicate(id: string, actor?: Actor): Promise<ProductResponseDto>;
   findGroupedByCategory(limit: number): Promise<any>;
   // Thùng rác (sản phẩm đã xóa mềm)
   findTrash(query: ProductQuery): Promise<any>;
@@ -44,7 +51,27 @@ export class ProductService implements IProductService {
     private readonly productRepo: IProductRepository,
     private readonly imageService: IImageService,
     private readonly salePricing: ISalePricingService,
+    private readonly campaignRepo: ICampaignRepository,
+    private readonly activityLog: IActivityLogService,
   ) {}
+
+  // Slug duy nhất: thêm hậu tố -2, -3... khi trùng (kể cả sản phẩm ẩn / đã xoá mềm)
+  private async uniqueSlug(base: string, excludeId?: string): Promise<string> {
+    const root = slugify(base, { lower: true, strict: true }) || "san-pham";
+    let candidate = root;
+    for (let i = 2; i < 1000; i++) {
+      const existed = await this.productRepo.findBySlug(candidate, true);
+      if (!existed || existed.id === excludeId) return candidate;
+      candidate = `${root}-${i}`;
+    }
+    return `${root}-${Date.now()}`;
+  }
+
+  private async assertCategoriesExist(categoryIds?: string[]) {
+    if (!categoryIds || categoryIds.length === 0) return;
+    const count = await this.productRepo.countCategories(categoryIds);
+    if (count !== new Set(categoryIds).size) throw new AppError("Có danh mục không tồn tại hoặc đã bị xoá", 400);
+  }
 
   // Xóa toàn bộ cache liên quan tới một sản phẩm cụ thể
   private async invalidateProductCache(id: string, slug: string) {
@@ -59,32 +86,103 @@ export class ProductService implements IProductService {
   }
 
   // Tạo sản phẩm mới
-  async create(dto: CreateProductDto): Promise<ProductResponseDto> {
-    // Tự động tạo slug chuẩn SEO từ tên sản phẩm
-    const slug = slugify(dto.name, { lower: true, strict: true });
+  async create(dto: CreateProductDto, actor?: Actor): Promise<ProductResponseDto> {
+    await this.assertCategoriesExist(dto.categoryIds);
+    // Slug chuẩn SEO, tự thêm hậu tố khi trùng (kể cả sản phẩm ẩn/nháp — slug là unique ở DB)
+    const slug = await this.uniqueSlug(dto.name);
 
-    // Kiểm tra slug có trùng lặp không (kể cả sản phẩm ẩn/nháp — slug là unique ở DB)
-    const existed = await this.productRepo.findBySlug(slug, true);
-    if (existed) {
-      throw new AppError("Sản phẩm với tên này đã tồn tại", 409);
+    if (dto.sku) {
+      const skuClash = await this.productRepo.findBySku(dto.sku);
+      if (skuClash) throw new AppError(`Mã SKU "${dto.sku}" đã được dùng cho sản phẩm "${skuClash.name}"`, 409);
     }
 
-    // Ghi dữ liệu vào DB (mô tả HTML được lọc chống XSS)
-    const product = await this.productRepo.create({
-      ...dto,
-      description: sanitizeProductHtml(dto.description),
-      shortDescription: stripHtml(dto.shortDescription),
-      slug,
-    });
+    let product;
+    try {
+      product = await this.productRepo.create({
+        ...dto,
+        description: sanitizeProductHtml(dto.description),
+        shortDescription: stripHtml(dto.shortDescription),
+        slug,
+      });
+    } catch (error: any) {
+      if (error?.code === "P2002") throw new AppError("Tên hoặc mã SKU đã tồn tại", 409);
+      throw error;
+    }
 
-    // Xóa cache danh sách, trang chủ và AI knowledge cache
     await Promise.all([
       deleteCacheByPattern(`${this.CACHE_KEY}:list:*`),
       deleteCacheByPattern(`${this.CACHE_KEY}:grouped:*`),
       AIService.invalidateKnowledgeCache(),
     ]);
 
+    await this.activityLog.record({
+      type: "PRODUCT_CREATED",
+      message: `Tạo sản phẩm "${product.name}" (${Number(product.price).toLocaleString("vi-VN")}đ)`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "product",
+      entityId: product.id,
+    });
+
     return ProductResponseDto.from(product);
+  }
+
+  async bulkUpdate(dto: BulkProductDto, actor?: Actor): Promise<{ affected: number }> {
+    if (dto.action === "add_category" || dto.action === "remove_category") {
+      await this.assertCategoriesExist([String(dto.value)]);
+    }
+    const affected = await this.productRepo.bulkUpdate(dto.ids, dto.action, dto.value);
+    await Promise.all([
+      deleteCacheByPattern(`${this.CACHE_KEY}:*`),
+      AIService.invalidateKnowledgeCache(),
+    ]);
+    const label: Record<BulkProductDto["action"], string> = {
+      set_status: `đổi trạng thái → ${String(dto.value)}`,
+      set_available: dto.value ? "đánh dấu còn hàng" : "đánh dấu hết hàng",
+      add_category: "thêm vào danh mục",
+      remove_category: "gỡ khỏi danh mục",
+      soft_delete: "chuyển vào thùng rác",
+    };
+    await this.activityLog.record({
+      type: "PRODUCT_BULK_UPDATED",
+      message: `${label[dto.action]} ${affected} sản phẩm`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "product",
+      data: { ids: dto.ids, action: dto.action, value: dto.value },
+    });
+    return { affected };
+  }
+
+  async duplicate(id: string, actor?: Actor): Promise<ProductResponseDto> {
+    const source = await this.productRepo.findById(id);
+    if (!source) throw new AppError("Sản phẩm không tồn tại", 404);
+    const name = `${source.name} (bản sao)`;
+    const slug = await this.uniqueSlug(name);
+    const copy = await this.productRepo.create({
+      name,
+      slug,
+      shortDescription: source.shortDescription,
+      description: source.description,
+      price: source.price,
+      comparePrice: source.comparePrice,
+      status: "draft",
+      isAvailable: source.isAvailable,
+      stockQuantity: source.stockQuantity,
+      metaTitle: source.metaTitle,
+      metaDescription: source.metaDescription,
+      categoryIds: ((source as any).categories ?? []).map((c: any) => c.categoryId),
+    });
+    await deleteCacheByPattern(`${this.CACHE_KEY}:list:*`);
+    await this.activityLog.record({
+      type: "PRODUCT_CREATED",
+      message: `Nhân bản sản phẩm "${source.name}" → "${name}"`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "product",
+      entityId: copy.id,
+    });
+    return ProductResponseDto.from(copy);
   }
 
   // Lấy danh sách sản phẩm (hỗ trợ phân trang, tìm kiếm, lọc)
@@ -174,12 +272,12 @@ export class ProductService implements IProductService {
   }
 
   // Cập nhật sản phẩm
-  async update(id: string, dto: UpdateProductDto): Promise<ProductResponseDto> {
-    // Kiểm tra sản phẩm có tồn tại
+  async update(id: string, dto: UpdateProductDto, actor?: Actor): Promise<ProductResponseDto> {
     const exists = await this.productRepo.findById(id);
     if (!exists) {
       throw new AppError("Sản phẩm không tồn tại", 404);
     }
+    await this.assertCategoriesExist(dto.categoryIds);
 
     const updateData: any = { ...dto };
     if (dto.description !== undefined) {
@@ -189,21 +287,48 @@ export class ProductService implements IProductService {
       updateData.shortDescription = stripHtml(dto.shortDescription);
     }
 
-    // Cập nhật slug nếu tên sản phẩm thay đổi
-    if (dto.name && dto.name !== exists.name) {
-      const newSlug = slugify(dto.name, { lower: true, strict: true });
-      const clash = await this.productRepo.findBySlug(newSlug, true);
-      if (clash && clash.id !== id) {
-        throw new AppError("Sản phẩm với tên này đã tồn tại", 409);
-      }
-      updateData.slug = newSlug;
+    // Slug KHÔNG tự đổi theo tên (giữ link đã chia sẻ); chỉ đổi khi admin gửi slug mới
+    if (dto.slug && dto.slug !== exists.slug) {
+      updateData.slug = await this.uniqueSlug(dto.slug, id);
+    } else {
+      delete updateData.slug;
     }
 
-    // Thực hiện cập nhật
-    const updated = await this.productRepo.updateById(id, updateData);
+    if (dto.sku && dto.sku !== exists.sku) {
+      const skuClash = await this.productRepo.findBySku(dto.sku);
+      if (skuClash && skuClash.id !== id) {
+        throw new AppError(`Mã SKU "${dto.sku}" đã được dùng cho sản phẩm "${skuClash.name}"`, 409);
+      }
+    }
+
+    let updated;
+    try {
+      updated = await this.productRepo.updateById(id, updateData);
+    } catch (error: any) {
+      if (error?.code === "P2002") throw new AppError("Tên hoặc mã SKU đã tồn tại", 409);
+      throw error;
+    }
     if (!updated) {
       throw new AppError("Cập nhật sản phẩm thất bại", 500);
     }
+
+    // Giá đổi trong lúc có chiến dịch → tính lại giá sale theo % / số tiền giảm
+    const priceChanged = dto.price !== undefined && Number(dto.price) !== Number(exists.price);
+    if (priceChanged) {
+      await this.campaignRepo.recomputeSalePricesForProduct(id, Number(dto.price)).catch(() => null);
+    }
+
+    await this.activityLog.record({
+      type: priceChanged ? "PRODUCT_PRICE_CHANGED" : "PRODUCT_UPDATED",
+      message: priceChanged
+        ? `Đổi giá "${updated.name}": ${Number(exists.price).toLocaleString("vi-VN")}đ → ${Number(dto.price).toLocaleString("vi-VN")}đ`
+        : `Sửa sản phẩm "${updated.name}"`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "product",
+      entityId: id,
+      data: priceChanged ? { from: Number(exists.price), to: Number(dto.price) } : { fields: Object.keys(dto) },
+    });
 
     // Xóa cache liên quan và cache của AI
     const cacheInvalidations = [
@@ -228,18 +353,23 @@ export class ProductService implements IProductService {
     return ProductResponseDto.from(updated);
   }
 
-  // Xóa mềm sản phẩm
-  async delete(id: string): Promise<void> {
-    // Kiểm tra sản phẩm có tồn tại
+  // Xóa mềm sản phẩm (giữ nguyên status để khôi phục đúng trạng thái cũ)
+  async delete(id: string, actor?: Actor): Promise<void> {
     const exists = await this.productRepo.findById(id);
     if (!exists) {
       throw new AppError("Sản phẩm không tồn tại để xóa", 404);
     }
 
-    // Đánh dấu xóa mềm
     await this.productRepo.softDelete(id);
-
     await this.invalidateProductCache(id, exists.slug);
+    await this.activityLog.record({
+      type: "PRODUCT_DELETED",
+      message: `Chuyển sản phẩm "${exists.name}" vào thùng rác`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "product",
+      entityId: id,
+    });
   }
 
   // Lấy danh sách sản phẩm trong thùng rác (đã xóa mềm)

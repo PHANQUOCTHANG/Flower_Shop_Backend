@@ -10,6 +10,8 @@ import {
 import { IPaginatedResult } from "@/utils/query";
 import { OrderQuery } from "./order.type";
 import { getSearchPattern } from "@/utils/searchUtils";
+import { vnMonthRange, vnDayRange, toVnParts, dateKeyToDate } from "@/utils/vnTime";
+import { tierOf, tierRange, CustomerTier, CUSTOMER_TIER_THRESHOLDS } from "@/config/customerTiers";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -105,6 +107,39 @@ export interface CreateOrderInput {
   actor: TransitionActor;
 }
 
+export interface OrderSummary {
+  statusCounts: Record<string, number>;
+  refundPending: number;
+  today: { created: number; completedRevenue: number; deliveries: number; pendingPayment: number };
+}
+
+export interface CustomerSummary {
+  user: {
+    id: string;
+    fullName: string;
+    email: string;
+    phone: string | null;
+    avatar: string | null;
+    createdAt: Date;
+    lastLogin: Date | null;
+    blockedAt: Date | null;
+    blockedReason: string | null;
+    internalNote: string | null;
+    isActive: boolean;
+  };
+  stats: {
+    totalSpent: number;
+    orderCount: number;
+    completedCount: number;
+    cancelledCount: number;
+    firstOrderAt: Date | null;
+    lastOrderAt: Date | null;
+    tier: CustomerTier;
+  };
+  addresses: any[];
+  recentOrders: Order[];
+}
+
 export interface CreateOrderResult {
   order: OrderWithRelations;
   // Dòng nào bị tính giá gốc vì hết suất flash sale
@@ -172,6 +207,12 @@ export interface IOrderRepository {
   // Cộng số lượng đã bán khi đơn hoàn tất
   incrementSoldCount(orderId: string): Promise<void>;
   updateInternalNote(orderId: string, note: string | null): Promise<OrderWithRelations | null>;
+  // Tổng quan cho đầu trang danh sách (đếm theo trạng thái toàn hệ thống + hôm nay)
+  getSummary(): Promise<OrderSummary>;
+  // Danh sách để xuất CSV (cùng bộ lọc, tối đa `limit` dòng)
+  findForExport(query: OrderQuery, limit: number): Promise<OrderWithRelations[]>;
+  // Hồ sơ khách: thông tin + thống kê + địa chỉ + đơn gần đây
+  getCustomerSummary(userId: string): Promise<CustomerSummary | null>;
   // Payments
   createPayment(data: {
     orderId: string;
@@ -397,6 +438,8 @@ export class OrderRepository implements IOrderRepository {
     if (query.status) where.status = query.status;
     if (query.paymentStatus) where.paymentStatus = query.paymentStatus;
     if (query.paymentMethod) where.paymentMethod = query.paymentMethod;
+    if (query.userId) where.userId = query.userId;
+    if (query.deliveryDate) where.deliveryDate = dateKeyToDate(query.deliveryDate);
 
     if (query.dateFrom || query.dateTo) {
       where.createdAt = {};
@@ -736,212 +779,299 @@ export class OrderRepository implements IOrderRepository {
     return statusCounts;
   }
 
-  // ─── Khách hàng (admin) — viết lại ở GĐ4 bằng SQL tổng hợp ─────────────────
+  // ─── Khách hàng (admin) — SQL tổng hợp, phân trang ở DB ──────────────────
   async findAllCustomers(query: any) {
-    const page = Math.max(query.page ?? 1, 1);
-    const limit = Math.min(query.limit ?? 10, 100);
+    const page = Math.max(Number(query.page) || 1, 1);
+    const limit = Math.min(Number(query.limit) || 10, 100);
+    const offset = (page - 1) * limit;
+    const search: string | undefined = query.search?.trim() || undefined;
+    const tier = (query.tier as string | undefined)?.toUpperCase();
+    const tierFilter = tier && CUSTOMER_TIER_THRESHOLDS.some((t) => t.tier === tier) ? tierRange(tier as CustomerTier) : null;
+    const status: string | undefined = query.status;
 
-    const where: Prisma.UserWhereInput = {
-      deletedAt: null,
-      isActive: true,
-      role: "CUSTOMER",
+    const searchSql = search
+      ? Prisma.sql`AND (unaccent(u.full_name) ILIKE unaccent(${`%${search}%`}) OR u.email ILIKE ${`%${search}%`} OR u.phone ILIKE ${`%${search}%`})`
+      : Prisma.empty;
+    const statusSql =
+      status === "blocked" ? Prisma.sql`AND u.blocked_at IS NOT NULL` : status === "active" ? Prisma.sql`AND u.blocked_at IS NULL` : Prisma.empty;
+    const tierSql = tierFilter
+      ? tierFilter.max == null
+        ? Prisma.sql`AND u.total_spent >= ${tierFilter.min}`
+        : Prisma.sql`AND u.total_spent >= ${tierFilter.min} AND u.total_spent < ${tierFilter.max}`
+      : Prisma.empty;
+
+    const orderSql = (() => {
+      switch (query.sort) {
+        case "oldest": return Prisma.sql`u.created_at ASC`;
+        case "name-asc": return Prisma.sql`u.full_name ASC`;
+        case "name-desc": return Prisma.sql`u.full_name DESC`;
+        case "spent-asc": return Prisma.sql`u.total_spent ASC, u.created_at DESC`;
+        case "spent-desc": return Prisma.sql`u.total_spent DESC, u.created_at DESC`;
+        case "lastorder-asc": return Prisma.sql`u.last_order_at ASC NULLS LAST`;
+        case "lastorder-desc": return Prisma.sql`u.last_order_at DESC NULLS LAST`;
+        default: return Prisma.sql`u.created_at DESC`;
+      }
+    })();
+
+    // Thống kê đơn hoàn tất (chưa hoàn tiền) theo khách — LEFT JOIN để khách chưa mua vẫn hiện
+    const statsCte = Prisma.sql`
+      WITH s AS (
+        SELECT o.user_id,
+               COALESCE(SUM(o.total_price) FILTER (WHERE o.status = 'completed' AND o.payment_status <> 'refunded'), 0)::float AS total_spent,
+               COUNT(*) FILTER (WHERE o.status <> 'cancelled')::int AS order_count,
+               MAX(o.created_at) FILTER (WHERE o.status <> 'cancelled') AS last_order_at,
+               MIN(o.created_at) FILTER (WHERE o.status <> 'cancelled') AS first_order_at
+        FROM orders o GROUP BY o.user_id
+      ),
+      base AS (
+        SELECT u.id, u.full_name, u.email, u.phone, u.avatar, u.is_active, u.email_verified, u.blocked_at, u.created_at,
+               COALESCE(s.total_spent, 0)::float AS total_spent,
+               COALESCE(s.order_count, 0)::int AS order_count,
+               s.last_order_at, s.first_order_at
+        FROM users u
+        LEFT JOIN s ON s.user_id = u.id
+        WHERE u.deleted_at IS NULL AND u.role = 'CUSTOMER'
+      )
+    `;
+
+    const whereSql = Prisma.sql`WHERE TRUE ${searchSql} ${statusSql} ${tierSql}`;
+
+    type Row = {
+      id: string; full_name: string; email: string; phone: string | null; avatar: string | null;
+      is_active: boolean; email_verified: boolean; blocked_at: Date | null; created_at: Date;
+      total_spent: number; order_count: number; last_order_at: Date | null; first_order_at: Date | null;
     };
 
-    if (query.search) {
-      const normalizedSearch = getSearchPattern(query.search);
-      where.OR = [
-        { fullName: { contains: normalizedSearch, mode: "insensitive" } },
-        { email: { contains: query.search, mode: "insensitive" } },
-      ];
-    }
+    const [rows, countRows, summaryRows] = await Promise.all([
+      this.prisma.$queryRaw<Row[]>(Prisma.sql`
+        ${statsCte}
+        SELECT u.* FROM base u
+        ${whereSql}
+        ORDER BY ${orderSql}
+        LIMIT ${limit} OFFSET ${offset}
+      `),
+      this.prisma.$queryRaw<{ count: number }[]>(Prisma.sql`
+        ${statsCte}
+        SELECT COUNT(*)::int AS count FROM base u ${whereSql}
+      `),
+      this.prisma.$queryRaw<{ vip: number; gold: number; silver: number; bronze: number; active: number; total: number; new_this_month: number }[]>(Prisma.sql`
+        ${statsCte}
+        SELECT
+          COUNT(*) FILTER (WHERE total_spent >= 20000000)::int AS vip,
+          COUNT(*) FILTER (WHERE total_spent >= 10000000 AND total_spent < 20000000)::int AS gold,
+          COUNT(*) FILTER (WHERE total_spent >= 5000000 AND total_spent < 10000000)::int AS silver,
+          COUNT(*) FILTER (WHERE total_spent < 5000000)::int AS bronze,
+          COUNT(*) FILTER (WHERE blocked_at IS NULL)::int AS active,
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE first_order_at >= ${vnMonthRange(new Date()).start} AND first_order_at < ${vnMonthRange(new Date()).end})::int AS new_this_month
+        FROM base
+      `),
+    ]);
 
-    const users = await this.prisma.user.findMany({
-      where,
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        phone: true,
-        avatar: true,
-        isActive: true,
-        emailVerified: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    });
-
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-
-    const orderStats = await this.prisma.order.groupBy({
-      by: ["userId"],
-      where: {
-        status: OrderStatus.COMPLETED,
-        paymentStatus: { not: PaymentStatus.REFUNDED },
-        userId: { in: users.map((u) => u.id) },
-      },
-      _sum: { totalPrice: true },
-      _max: { createdAt: true },
-      _min: { createdAt: true },
-    });
-
-    const statsMap = new Map(
-      orderStats.map((s) => [
-        s.userId,
-        {
-          totalSpent: Number(s._sum.totalPrice || 0),
-          lastOrderDate: s._max.createdAt,
-          firstOrderDate: s._min.createdAt,
-        },
-      ]),
-    );
-
-    let customerStats = users
-      .map((user) => ({
-        ...user,
-        ...(statsMap.get(user.id) ?? { totalSpent: 0, lastOrderDate: null, firstOrderDate: null }),
-      }))
-      .filter((u) => u.totalSpent > 0);
-
-    const totalVIP = customerStats.filter((c) => c.totalSpent >= 20000000).length;
-    const totalGold = customerStats.filter((c) => c.totalSpent >= 10000000 && c.totalSpent < 20000000).length;
-    const totalSilver = customerStats.filter((c) => c.totalSpent >= 5000000 && c.totalSpent < 10000000).length;
-    const totalBronze = customerStats.filter((c) => c.totalSpent < 5000000).length;
-    const activeCustomers = customerStats.filter((c) => c.isActive).length;
-    const totalElements = customerStats.length;
-
-    if (query.tier && query.tier !== "Tất cả") {
-      customerStats = customerStats.filter((c) => {
-        let tier = "Đồng";
-        if (c.totalSpent >= 20000000) tier = "VIP";
-        else if (c.totalSpent >= 10000000) tier = "Vàng";
-        else if (c.totalSpent >= 5000000) tier = "Bạc";
-        return tier === query.tier;
-      });
-    }
-
-    const byDate = (a: Date | null, b: Date | null, dir: 1 | -1) => {
-      if (!a && !b) return 0;
-      if (!a) return 1;
-      if (!b) return -1;
-      return (new Date(a).getTime() - new Date(b).getTime()) * dir;
-    };
-
-    const sorted = [...customerStats];
-    switch (query.sort) {
-      case "oldest":
-        sorted.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-        break;
-      case "name-asc":
-        sorted.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        break;
-      case "name-desc":
-        sorted.sort((a, b) => b.fullName.localeCompare(a.fullName));
-        break;
-      case "spent-asc":
-        sorted.sort((a, b) => a.totalSpent - b.totalSpent);
-        break;
-      case "spent-desc":
-        sorted.sort((a, b) => b.totalSpent - a.totalSpent);
-        break;
-      case "lastorder-asc":
-        sorted.sort((a, b) => byDate(a.lastOrderDate, b.lastOrderDate, 1));
-        break;
-      case "lastorder-desc":
-        sorted.sort((a, b) => byDate(a.lastOrderDate, b.lastOrderDate, -1));
-        break;
-      default:
-        sorted.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    }
-
-    const start = (page - 1) * limit;
-    const paginatedData = sorted.slice(start, start + limit);
-
-    const newCustomersThisMonth = customerStats.filter(
-      (c) => c.firstOrderDate && c.firstOrderDate >= monthStart && c.firstOrderDate <= monthEnd,
-    ).length;
+    const summary = summaryRows[0];
+    const data = rows.map((r) => ({
+      id: r.id,
+      fullName: r.full_name,
+      email: r.email,
+      phone: r.phone,
+      avatar: r.avatar,
+      isActive: r.is_active,
+      isBlocked: !!r.blocked_at,
+      emailVerified: r.email_verified,
+      createdAt: r.created_at,
+      totalSpent: Number(r.total_spent ?? 0),
+      orderCount: Number(r.order_count ?? 0),
+      lastOrderDate: r.last_order_at,
+      firstOrderDate: r.first_order_at,
+      tier: tierOf(Number(r.total_spent ?? 0)),
+    }));
+    const total = countRows[0]?.count ?? 0;
 
     return {
-      data: paginatedData,
-      total: customerStats.length,
+      data,
+      total,
       page,
       limit,
-      totalPages: Math.ceil(customerStats.length / limit),
-      newCustomersThisMonth,
-      totalVIP,
-      totalGold,
-      totalSilver,
-      totalBronze,
-      activeCustomers,
-      totalElements,
+      totalPages: Math.ceil(total / limit),
+      newCustomersThisMonth: summary?.new_this_month ?? 0,
+      totalVIP: summary?.vip ?? 0,
+      totalGold: summary?.gold ?? 0,
+      totalSilver: summary?.silver ?? 0,
+      totalBronze: summary?.bronze ?? 0,
+      activeCustomers: summary?.active ?? 0,
+      totalElements: summary?.total ?? 0,
     };
   }
 
-  // ─── Dashboard Stats ──────────────────────────────────────────────────────
+  async getCustomerSummary(userId: string): Promise<CustomerSummary | null> {
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, deletedAt: null },
+      select: {
+        id: true, fullName: true, email: true, phone: true, avatar: true, createdAt: true, lastLogin: true,
+        blockedAt: true, blockedReason: true, internalNote: true, isActive: true,
+      },
+    });
+    if (!user) return null;
+
+    const [agg, completed, cancelled, addresses, recentOrders] = await Promise.all([
+      this.prisma.order.aggregate({
+        where: { userId, status: { not: OrderStatus.CANCELLED } },
+        _count: true,
+        _min: { createdAt: true },
+        _max: { createdAt: true },
+      }),
+      this.prisma.order.aggregate({
+        where: { userId, status: OrderStatus.COMPLETED, paymentStatus: { not: PaymentStatus.REFUNDED } },
+        _sum: { totalPrice: true },
+        _count: true,
+      }),
+      this.prisma.order.count({ where: { userId, status: OrderStatus.CANCELLED } }),
+      this.prisma.address.findMany({ where: { userId }, orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }] }),
+      this.prisma.order.findMany({ where: { userId }, orderBy: { createdAt: "desc" }, take: 10, include: { items: true } }),
+    ]);
+
+    const totalSpent = Number(completed._sum.totalPrice ?? 0);
+    return {
+      user,
+      stats: {
+        totalSpent,
+        orderCount: agg._count,
+        completedCount: completed._count,
+        cancelledCount: cancelled,
+        firstOrderAt: agg._min.createdAt,
+        lastOrderAt: agg._max.createdAt,
+        tier: tierOf(totalSpent),
+      },
+      addresses,
+      recentOrders,
+    };
+  }
+
+  // ─── Tổng quan đầu trang đơn hàng ─────────────────────────────────────────
+  async getSummary(): Promise<OrderSummary> {
+    const today = toVnParts().dateKey;
+    const { start, end } = vnDayRange(today);
+    const [statusCounts, refundPending, created, revenue, deliveries, pendingPayment] = await Promise.all([
+      this.getStatusCounts(),
+      this.prisma.order.count({ where: { paymentStatus: PaymentStatus.REFUND_PENDING } }),
+      this.prisma.order.count({ where: { createdAt: { gte: start, lt: end } } }),
+      this.prisma.order.aggregate({
+        where: { status: OrderStatus.COMPLETED, paymentStatus: { not: PaymentStatus.REFUNDED }, updatedAt: { gte: start, lt: end } },
+        _sum: { totalPrice: true },
+      }),
+      this.prisma.order.count({
+        where: { deliveryDate: dateKeyToDate(today), status: { in: [OrderStatus.PENDING, OrderStatus.PROCESSING, OrderStatus.SHIPPING] } },
+      }),
+      this.prisma.order.count({ where: { status: OrderStatus.PENDING_PAYMENT } }),
+    ]);
+    return {
+      statusCounts,
+      refundPending,
+      today: { created, completedRevenue: Number(revenue._sum.totalPrice ?? 0), deliveries, pendingPayment },
+    };
+  }
+
+  async findForExport(query: OrderQuery, limit: number): Promise<OrderWithRelations[]> {
+    const where: Prisma.OrderWhereInput = {};
+    if (query.status) where.status = query.status;
+    if (query.paymentStatus) where.paymentStatus = query.paymentStatus;
+    if (query.paymentMethod) where.paymentMethod = query.paymentMethod;
+    if (query.userId) where.userId = query.userId;
+    if (query.deliveryDate) where.deliveryDate = dateKeyToDate(query.deliveryDate);
+    if (query.dateFrom || query.dateTo) {
+      where.createdAt = {};
+      if (query.dateFrom) where.createdAt.gte = new Date(query.dateFrom);
+      if (query.dateTo) {
+        const endDate = new Date(query.dateTo);
+        endDate.setHours(23, 59, 59, 999);
+        where.createdAt.lte = endDate;
+      }
+    }
+    if (query.search) {
+      where.OR = [
+        { orderCode: { contains: query.search, mode: "insensitive" } },
+        { shippingPhone: { contains: query.search, mode: "insensitive" } },
+        { name: { contains: getSearchPattern(query.search), mode: "insensitive" } },
+      ];
+    }
+    return this.prisma.order.findMany({ where, include: ORDER_INCLUDE, orderBy: { createdAt: "desc" }, take: limit });
+  }
+
+  // ─── Dashboard Stats (ranh giới tháng theo giờ Việt Nam) ──────────────────
   async getDashboardStats(): Promise<DashboardStats> {
     const now = new Date();
-    const curStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const curEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const prevEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+    const cur = vnMonthRange(now, 0);
+    const prev = vnMonthRange(now, -1);
 
     // Doanh thu = đơn hoàn tất và chưa hoàn tiền
-    const revenueWhere = (gte: Date, lte: Date): Prisma.OrderWhereInput => ({
+    const revenueWhere = (r: { start: Date; end: Date }): Prisma.OrderWhereInput => ({
       status: OrderStatus.COMPLETED,
       paymentStatus: { not: PaymentStatus.REFUNDED },
-      createdAt: { gte, lte },
+      createdAt: { gte: r.start, lt: r.end },
     });
+    // Khách mới = khách có đơn ĐẦU TIÊN (không tính huỷ) trong kỳ
+    const newCustomers = (r: { start: Date; end: Date }) =>
+      this.prisma.$queryRaw<{ count: number }[]>`
+        SELECT COUNT(*)::int AS count FROM (
+          SELECT user_id, MIN(created_at) AS first_order FROM orders WHERE status <> 'cancelled' GROUP BY user_id
+        ) f WHERE f.first_order >= ${r.start} AND f.first_order < ${r.end}
+      `.then((rows) => rows[0]?.count ?? 0);
 
     const [
       curRevenueAgg,
       prevRevenueAgg,
       curOrderCount,
       prevOrderCount,
-      curPendingCount,
-      prevPendingCount,
+      pendingNow,
       curNewCustomers,
       prevNewCustomers,
       dailyOrders,
       topItems,
+      categoryRows,
     ] = await Promise.all([
-      this.prisma.order.aggregate({ where: revenueWhere(curStart, curEnd), _sum: { totalPrice: true } }),
-      this.prisma.order.aggregate({ where: revenueWhere(prevStart, prevEnd), _sum: { totalPrice: true } }),
-      this.prisma.order.count({ where: { createdAt: { gte: curStart, lte: curEnd } } }),
-      this.prisma.order.count({ where: { createdAt: { gte: prevStart, lte: prevEnd } } }),
-      this.prisma.order.count({ where: { status: OrderStatus.PENDING, createdAt: { gte: curStart, lte: curEnd } } }),
-      this.prisma.order.count({ where: { status: OrderStatus.PENDING, createdAt: { gte: prevStart, lte: prevEnd } } }),
-      this.prisma.order.groupBy({ by: ["userId"], where: { createdAt: { gte: curStart, lte: curEnd } }, _min: { createdAt: true } }),
-      this.prisma.order.groupBy({ by: ["userId"], where: { createdAt: { gte: prevStart, lte: prevEnd } }, _min: { createdAt: true } }),
+      this.prisma.order.aggregate({ where: revenueWhere(cur), _sum: { totalPrice: true } }),
+      this.prisma.order.aggregate({ where: revenueWhere(prev), _sum: { totalPrice: true } }),
+      this.prisma.order.count({ where: { createdAt: { gte: cur.start, lt: cur.end } } }),
+      this.prisma.order.count({ where: { createdAt: { gte: prev.start, lt: prev.end } } }),
+      // Đơn chờ xử lý là tổng hiện tại (không lọc theo tháng)
+      this.prisma.order.count({ where: { status: { in: [OrderStatus.PENDING, OrderStatus.PROCESSING] } } }),
+      newCustomers(cur),
+      newCustomers(prev),
       this.prisma.$queryRaw<{ day: string; revenue: number; orders: number }[]>`
         SELECT
           TO_CHAR(created_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS day,
           COALESCE(SUM(total_price), 0)::float AS revenue,
           COUNT(*)::int AS orders
         FROM orders
-        WHERE created_at >= ${curStart} AND created_at <= ${curEnd}
+        WHERE created_at >= ${cur.start} AND created_at < ${cur.end}
           AND status = 'completed' AND payment_status <> 'refunded'
         GROUP BY day
         ORDER BY day ASC
       `,
       this.prisma.orderItem.groupBy({
         by: ["productId"],
-        where: { order: { status: OrderStatus.COMPLETED, createdAt: { gte: curStart, lte: curEnd } } },
+        where: { order: { status: OrderStatus.COMPLETED, paymentStatus: { not: PaymentStatus.REFUNDED }, createdAt: { gte: cur.start, lt: cur.end } } },
         _sum: { quantity: true, subtotal: true },
         orderBy: { _sum: { quantity: "desc" } },
         take: 10,
       }),
+      // Phân bố danh mục trên TOÀN BỘ dòng hàng hoàn tất trong tháng (không chỉ top 10)
+      this.prisma.$queryRaw<{ name: string; quantity: number }[]>`
+        SELECT COALESCE(c.name, 'Khác') AS name, COALESCE(SUM(oi.quantity), 0)::int AS quantity
+        FROM order_items oi
+        JOIN orders o ON o.id = oi.order_id
+        LEFT JOIN LATERAL (SELECT pc.category_id FROM product_categories pc WHERE pc.product_id = oi.product_id LIMIT 1) pc ON TRUE
+        LEFT JOIN categories c ON c.id = pc.category_id
+        WHERE o.status = 'completed' AND o.payment_status <> 'refunded'
+          AND o.created_at >= ${cur.start} AND o.created_at < ${cur.end}
+        GROUP BY c.name ORDER BY 2 DESC
+      `,
     ]);
 
     const productIds = topItems.map((i) => i.productId);
     const products = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
-      select: {
-        id: true,
-        name: true,
-        thumbnailUrl: true,
-        categories: { select: { category: { select: { name: true } } }, take: 1 },
-      },
+      select: { id: true, name: true, thumbnailUrl: true },
     });
     const productMap = new Map(products.map((p) => [p.id, p]));
 
@@ -956,27 +1086,19 @@ export class OrderRepository implements IOrderRepository {
       };
     });
 
-    const categoryMap = new Map<string, { name: string; quantity: number }>();
-    let totalQty = 0;
-    topItems.forEach((item) => {
-      const product = productMap.get(item.productId);
-      const catName = product?.categories?.[0]?.category?.name ?? "Khác";
-      const qty = item._sum?.quantity ?? 0;
-      totalQty += qty;
-      const existing = categoryMap.get(catName);
-      if (existing) existing.quantity += qty;
-      else categoryMap.set(catName, { name: catName, quantity: qty });
-    });
+    const totalQty = categoryRows.reduce((sum, c) => sum + Number(c.quantity), 0);
+    const categoryDistribution = categoryRows.map((c) => ({
+      name: c.name,
+      quantity: Number(c.quantity),
+      percentage: totalQty > 0 ? Math.round((Number(c.quantity) / totalQty) * 100) : 0,
+    }));
 
-    const categoryDistribution = Array.from(categoryMap.values())
-      .sort((a, b) => b.quantity - a.quantity)
-      .map((cat) => ({ ...cat, percentage: totalQty > 0 ? Math.round((cat.quantity / totalQty) * 100) : 0 }));
-
-    const daysInMonth = curEnd.getDate();
+    // Trục ngày theo lịch VN của tháng hiện tại
+    const parts = toVnParts(now);
+    const daysInMonth = new Date(Date.UTC(parts.year, parts.month, 0)).getUTCDate();
     const revenueMap = new Map(dailyOrders.map((d) => [d.day, { revenue: d.revenue, orders: d.orders }]));
     const revenueByDay = Array.from({ length: daysInMonth }, (_, i) => {
-      const date = new Date(curStart.getFullYear(), curStart.getMonth(), i + 1);
-      const key = date.toISOString().slice(0, 10);
+      const key = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`;
       const data = revenueMap.get(key);
       return { date: key, revenue: data?.revenue ?? 0, orders: data?.orders ?? 0 };
     });
@@ -985,14 +1107,14 @@ export class OrderRepository implements IOrderRepository {
       currentMonth: {
         totalRevenue: Number(curRevenueAgg._sum.totalPrice ?? 0),
         totalOrders: curOrderCount,
-        newCustomers: curNewCustomers.length,
-        pendingOrders: curPendingCount,
+        newCustomers: curNewCustomers,
+        pendingOrders: pendingNow,
       },
       prevMonth: {
         totalRevenue: Number(prevRevenueAgg._sum.totalPrice ?? 0),
         totalOrders: prevOrderCount,
-        newCustomers: prevNewCustomers.length,
-        pendingOrders: prevPendingCount,
+        newCustomers: prevNewCustomers,
+        pendingOrders: pendingNow,
       },
       revenueByDay,
       categoryDistribution,

@@ -17,14 +17,21 @@ import {
   CACHE_NULL,
   isCacheNull,
 } from "@/utils/cache";
+import { IEmailService, escapeHtml, getClientUrl } from "@/module/auth/email/email.service";
+import { IActivityLogService } from "@/module/activity-log/activity-log.service";
+import { markSessionsRevoked } from "@/middleware/auth.middleware";
+import { Actor } from "@/utils/actor";
+import logger from "@/utils/logger";
 
 export interface IUserService {
-  create(dto: CreateUserRequestDto): Promise<UserResponseDto>;
+  create(dto: CreateUserRequestDto, actor?: Actor): Promise<UserResponseDto>;
   findAll(query?: any): Promise<any>;
   findById(id: string): Promise<UserResponseDto>;
   update(id: string, dto: UpdateUserRequestDto, actorId: string): Promise<UserResponseDto>;
   updateProfile(id: string, dto: UpdateProfileRequestDto): Promise<UserResponseDto>;
   updateAvatar(id: string, avatarUrl: string): Promise<UserResponseDto>;
+  updateInternalNote(id: string, note: string): Promise<UserResponseDto>;
+  resendInvite(id: string): Promise<void>;
   delete(id: string, actorId: string): Promise<void>;
 }
 
@@ -37,15 +44,17 @@ export class UserService implements IUserService {
   constructor(
     private readonly userRepo: IUserRepository,
     private readonly refreshRepo: IRefreshTokenRepository,
+    private readonly emailService: IEmailService,
+    private readonly activityLog: IActivityLogService,
   ) {}
 
-  async create(dto: CreateUserRequestDto): Promise<UserResponseDto> {
+  async create(dto: CreateUserRequestDto, actor?: Actor): Promise<UserResponseDto> {
     const existed = await this.userRepo.findByEmail(dto.email);
     if (existed) throw new AppError("Email đã tồn tại", 409);
 
-    const passwordHash = dto.password
-      ? await bcrypt.hash(dto.password, 10)
-      : undefined;
+    const isStaff = dto.role === "ADMIN" || dto.role === "STAFF";
+    // Nhân viên tự đặt mật khẩu qua email — admin không đặt hộ
+    const passwordHash = dto.password && !isStaff ? await bcrypt.hash(dto.password, 10) : undefined;
 
     // Tài khoản do admin tạo được coi là đã kích hoạt
     const user = await this.userRepo.create({
@@ -57,7 +66,53 @@ export class UserService implements IUserService {
 
     await deleteCacheByPattern(`${this.CACHE_KEY}:list:*`);
 
+    if (isStaff) {
+      await this.sendInviteEmail(user.email, user.fullName).catch((e) =>
+        logger.warn(`[User] Không gửi được email mời cho ${user.email}: ${e.message}`),
+      );
+    }
+
+    await this.activityLog.record({
+      type: "USER_CREATED",
+      message: `Tạo tài khoản ${user.role === "CUSTOMER" ? "khách hàng" : "nhân viên"} ${user.fullName} (${user.email})`,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "user",
+      entityId: user.id,
+      data: { role: user.role },
+    });
+
     return UserResponseDto.from(user);
+  }
+
+  // Email mời nhân viên: dùng luồng Quên mật khẩu (OTP → đặt mật khẩu) ở trang đăng nhập quản trị
+  private async sendInviteEmail(email: string, fullName: string) {
+    const link = `${getClientUrl()}/admin/forgot-password?email=${encodeURIComponent(email)}`;
+    await this.emailService.send(
+      email,
+      "Bạn được thêm vào hệ thống quản trị",
+      `<div style="font-family: sans-serif; padding: 20px; border: 1px solid #eee; max-width: 560px;">
+        <h2>Xin chào ${escapeHtml(fullName)},</h2>
+        <p>Bạn vừa được cấp tài khoản nhân viên với email <strong>${escapeHtml(email)}</strong>.</p>
+        <p>Để bắt đầu, hãy đặt mật khẩu cho tài khoản (mã xác nhận sẽ được gửi về email này):</p>
+        <p><a href="${escapeHtml(link)}" style="background:#0f172a;color:#13ec5b;padding:10px 20px;text-decoration:none;border-radius:6px;display:inline-block;font-weight:bold;">Đặt mật khẩu</a></p>
+        <p style="color:#666;font-size:13px;">Nếu bạn không mong đợi email này, hãy bỏ qua.</p>
+      </div>`,
+    );
+  }
+
+  async resendInvite(id: string): Promise<void> {
+    const user = await this.userRepo.findById(id);
+    if (!user) throw new AppError("Người dùng không tồn tại", 404);
+    if (user.role === "CUSTOMER") throw new AppError("Chỉ gửi email mời cho tài khoản nhân viên", 400);
+    await this.sendInviteEmail(user.email, user.fullName);
+  }
+
+  async updateInternalNote(id: string, note: string): Promise<UserResponseDto> {
+    const updated = await this.userRepo.updateById(id, { internalNote: note.trim() || null });
+    if (!updated) throw new AppError("Người dùng không tồn tại", 404);
+    await this.invalidate(id);
+    return UserResponseDto.from(updated);
   }
 
   async findAll(query: any): Promise<any> {
@@ -148,8 +203,34 @@ export class UserService implements IUserService {
     if (!updated) throw new AppError("Cập nhật thất bại", 500);
 
     // Khoá / đổi quyền / đổi mật khẩu → kết thúc mọi phiên đăng nhập hiện có
+    // (refresh token thu hồi + cờ chặn access token còn hạn)
     if (mustRevokeSessions) {
       await this.refreshRepo.revokeAllByUser(id);
+      await markSessionsRevoked(id);
+    }
+
+    const actor: Actor = { type: "ADMIN", id: actorId };
+    if (role && role !== exists.role) {
+      await this.activityLog.record({
+        type: "USER_ROLE_CHANGED",
+        message: `Đổi vai trò ${exists.fullName}: ${exists.role} → ${role}`,
+        actorId: actor.id,
+        actorType: actor.type,
+        entityType: "user",
+        entityId: id,
+        data: { from: exists.role, to: role },
+      });
+    }
+    if (blocked !== undefined && blocked !== !!exists.blockedAt) {
+      await this.activityLog.record({
+        type: blocked ? "USER_BLOCKED" : "USER_UNBLOCKED",
+        message: `${blocked ? "Khoá" : "Mở khoá"} tài khoản ${exists.fullName} (${exists.email})${blocked && blockedReason ? ` — ${blockedReason}` : ""}`,
+        actorId: actor.id,
+        actorType: actor.type,
+        entityType: "user",
+        entityId: id,
+        data: { reason: blockedReason ?? null },
+      });
     }
 
     await this.invalidate(id);
@@ -181,6 +262,7 @@ export class UserService implements IUserService {
 
     await this.userRepo.softDelete(id);
     await this.refreshRepo.revokeAllByUser(id);
+    await markSessionsRevoked(id);
     await this.invalidate(id);
   }
 

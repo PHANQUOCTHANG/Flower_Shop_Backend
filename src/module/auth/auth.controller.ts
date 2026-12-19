@@ -83,6 +83,12 @@ export const login = asyncHandler(async (req: Request, res: Response) => {
   sendAuthResponse(res, result, 200);
 });
 
+// POST | /api/auth/admin/login — chỉ ADMIN/STAFF (từ chối trước khi phát token)
+export const adminLogin = asyncHandler(async (req: Request, res: Response) => {
+  const result = await authService.login(req.body, userAgentOf(req), true);
+  sendAuthResponse(res, result, 200);
+});
+
 // POST | /api/auth/google — chỉ chấp nhận Google ID token (credential)
 export const googleLogin = asyncHandler(async (req: Request, res: Response) => {
   const { token } = req.body;

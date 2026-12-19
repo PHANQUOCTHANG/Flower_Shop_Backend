@@ -4,6 +4,7 @@ import { ApiResponse } from "@/utils/apiResponse";
 import asyncHandler from "@/utils/asyncHandler";
 import { normalizeQueryProduct } from "@/module/product/product.type";
 import { isStaffRole } from "@/middleware/auth.middleware";
+import { actorOf } from "@/utils/actor";
 
 // Trích xuất file từ request theo field name
 function extractFiles(req: Request, field: string): Express.Multer.File[] {
@@ -32,14 +33,17 @@ export const createProduct = asyncHandler(
     const thumbnailHeight = thumbnailFile?.height ?? undefined;
 
     // Gọi service tạo sản phẩm
-    const data = await productService.create({
-      ...req.body,
-      ...(thumbnailUrl && { thumbnailUrl }),
-      ...(thumbnailPublicId && { thumbnailPublicId }),
-      ...(thumbnailWidth && { thumbnailWidth }),
-      ...(thumbnailHeight && { thumbnailHeight }),
-      images,
-    });
+    const data = await productService.create(
+      {
+        ...req.body,
+        ...(thumbnailUrl && { thumbnailUrl }),
+        ...(thumbnailPublicId && { thumbnailPublicId }),
+        ...(thumbnailWidth && { thumbnailWidth }),
+        ...(thumbnailHeight && { thumbnailHeight }),
+        images,
+      },
+      actorOf(req),
+    );
 
     return res
       .status(201)
@@ -225,7 +229,7 @@ export const updateProduct = asyncHandler(
     }
 
     // Thực hiện cập nhật
-    const data = await productService.update(productId, updateBody);
+    const data = await productService.update(productId, updateBody, actorOf(req));
 
     return res
       .status(200)
@@ -236,12 +240,24 @@ export const updateProduct = asyncHandler(
 // [DELETE] /api/v1/products/:id - Xóa sản phẩm
 export const deleteProduct = asyncHandler(
   async (req: Request, res: Response): Promise<Response> => {
-    await productService.delete(req.params.id as string);
+    await productService.delete(req.params.id as string, actorOf(req));
     return res
       .status(200)
       .json(ApiResponse.success(null, "Đã xóa sản phẩm thành công"));
   },
 );
+
+// [PATCH] /api/v1/products/bulk - Thao tác hàng loạt
+export const bulkUpdate = asyncHandler(async (req: Request, res: Response): Promise<Response> => {
+  const result = await productService.bulkUpdate(req.body, actorOf(req));
+  return res.status(200).json(ApiResponse.success(result, `Đã cập nhật ${result.affected} sản phẩm`));
+});
+
+// [POST] /api/v1/products/:id/duplicate - Nhân bản thành bản nháp
+export const duplicateProduct = asyncHandler(async (req: Request, res: Response): Promise<Response> => {
+  const data = await productService.duplicate(req.params.id as string, actorOf(req));
+  return res.status(201).json(ApiResponse.success(data, "Đã tạo bản sao (nháp)"));
+});
 
 // [GET] /api/v1/products/trash - Lấy danh sách sản phẩm trong thùng rác
 export const getTrashProducts = asyncHandler(

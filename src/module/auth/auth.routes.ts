@@ -26,6 +26,9 @@ router.post("/register/verify", otpRateLimiter, validationMiddleware(verifyOtpSc
 // POST | /api/auth/login | Đăng nhập
 router.post("/login", authRateLimiter, validationMiddleware(loginSchema), authCtrl.login);
 
+// POST | /api/auth/admin/login | Đăng nhập trang quản trị (chỉ ADMIN/STAFF)
+router.post("/admin/login", authRateLimiter, validationMiddleware(loginSchema), authCtrl.adminLogin);
+
 // POST | /api/auth/google | Đăng nhập bằng Google (ID token)
 router.post("/google", authRateLimiter, authCtrl.googleLogin);
 

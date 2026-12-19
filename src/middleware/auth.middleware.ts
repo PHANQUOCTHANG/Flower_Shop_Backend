@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import AppError from "../utils/appError";
 import { JwtPayload } from "@/types/express";
-import { getCache } from "@/utils/cache";
+import { getCache, setCache } from "@/utils/cache";
 
 // Lấy JWT secret từ environment variable
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -44,11 +44,26 @@ export const requireAuth = async (
       return next(new AppError("Token đã bị thu hồi, vui lòng đăng nhập lại", 401));
     }
 
-    req.user = verifyJWT(token);
+    const payload = verifyJWT(token);
+
+    // Tài khoản vừa bị khoá/đổi quyền: cờ ngắn hạn trong cache chặn ngay cả khi access
+    // token chưa hết hạn (refresh token đã bị thu hồi nên không gia hạn được)
+    const revoked = await getCache<string>(`auth:revoked:${payload.userId}`);
+    if (revoked) {
+      return next(new AppError("Phiên đăng nhập đã bị thu hồi, vui lòng đăng nhập lại", 401));
+    }
+
+    req.user = payload;
     next();
   } catch {
     next(new AppError("Invalid or expired token", 401));
   }
+};
+
+// Đặt cờ thu hồi phiên cho một người dùng (khoá tài khoản, đổi vai trò, xoá)
+export const markSessionsRevoked = async (userId: string): Promise<void> => {
+  // Bằng thời hạn access token (15 phút) + dự phòng
+  await setCache(`auth:revoked:${userId}`, "1", 20 * 60, { jitter: false });
 };
 
 // Gắn req.user nếu có token hợp lệ; KHÔNG lỗi khi thiếu/sai token.

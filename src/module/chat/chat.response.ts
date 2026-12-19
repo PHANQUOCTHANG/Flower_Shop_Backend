@@ -41,7 +41,12 @@ export class ChatResponseDto {
   userId: string;
   status: string;
   lastMessageAt: string | null;
-  user?: any;
+  // Nhân viên đang phụ trách
+  adminId: string | null;
+  admin?: { id: string; fullName: string } | null;
+  // Số tin của khách chưa đọc (danh sách inbox)
+  unreadCount?: number;
+  user?: { id?: string; fullName: string; avatar: string | null; email?: string } | null;
   lastMessage?: {
     content: string;
     createdAt: string;
@@ -56,8 +61,11 @@ export class ChatResponseDto {
     this.userId = data.userId;
     this.status = data.status;
     this.lastMessageAt = data.lastMessageAt?.toISOString() || null;
+    this.adminId = data.adminId ?? null;
+    this.admin = data.admin ? { id: data.admin.id, fullName: data.admin.fullName } : null;
+    if (data.unreadCount !== undefined) this.unreadCount = data.unreadCount;
     this.user = data.user
-      ? { fullName: data.user.fullName, avatarUrl: data.user.avatarUrl }
+      ? { id: data.user.id, fullName: data.user.fullName, avatar: data.user.avatar ?? null, email: data.user.email }
       : null;
     this.lastMessage = data.messages?.[0]
       ? {

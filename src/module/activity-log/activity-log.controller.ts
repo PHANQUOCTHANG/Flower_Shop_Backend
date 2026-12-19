@@ -1,66 +1,58 @@
-import { Request, Response, NextFunction } from "express";
-import { IActivityLogService } from "./activity-log.service";
+import { Request, Response } from "express";
+import asyncHandler from "@/utils/asyncHandler";
+import { ApiResponse } from "@/utils/apiResponse";
+import { getUserId } from "@/helpers/getUserId";
+import { firstString } from "@/utils/validation";
+import { activityLogService } from "@/config/container";
+import { ACTIVITY_LOG_TYPES } from "./activity-log.service";
 
-export class ActivityLogController {
-  constructor(private readonly service: IActivityLogService) {}
+const parseDate = (value?: string) => {
+  if (!value) return undefined;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+};
 
-  // GET /api/activity-logs
-  getAll = async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const page = parseInt(req.query.page as string) || 1;
-      const limit = parseInt(req.query.limit as string) || 20;
-      const type = (req.query.type as string) || undefined;
+// GET /activity-logs — trạng thái đã đọc tính theo người đang xem
+export const getAll = asyncHandler(async (req: Request, res: Response) => {
+  const to = parseDate(firstString(req.query.to));
+  if (to && /^\d{4}-\d{2}-\d{2}$/.test(firstString(req.query.to) ?? "")) to.setHours(23, 59, 59, 999);
+  const result = await activityLogService.findAll(
+    {
+      page: Number(firstString(req.query.page)) || 1,
+      limit: Number(firstString(req.query.limit)) || 20,
+      type: firstString(req.query.type),
+      actorId: firstString(req.query.actorId),
+      entityType: firstString(req.query.entityType),
+      entityId: firstString(req.query.entityId),
+      from: parseDate(firstString(req.query.from)),
+      to,
+      unreadOnly: firstString(req.query.unreadOnly) === "true",
+    },
+    getUserId(req),
+  );
+  return res.status(200).json(ApiResponse.paginate(result));
+});
 
-      const result = await this.service.findAll({ page, limit, type });
+// GET /activity-logs/types — nhãn tiếng Việt cho bộ lọc
+export const getTypes = asyncHandler(async (_req: Request, res: Response) => {
+  return res.status(200).json(ApiResponse.success(ACTIVITY_LOG_TYPES));
+});
 
-      res.json({
-        status: "success",
-        message: "Lấy danh sách activity log thành công",
-        data: result.data,
-        meta: {
-          total: result.total,
-          page: result.page,
-          limit: result.limit,
-          totalPages: result.totalPages,
-        },
-      });
-    } catch (error) {
-      next(error);
-    }
-  };
+// GET /activity-logs/unread-count
+export const getUnreadCount = asyncHandler(async (req: Request, res: Response) => {
+  const count = await activityLogService.countUnread(getUserId(req));
+  return res.status(200).json(ApiResponse.success({ count }));
+});
 
-  // GET /api/activity-logs/unread-count
-  getUnreadCount = async (_req: Request, res: Response, next: NextFunction) => {
-    try {
-      const count = await this.service.countUnread();
-      res.json({ status: "success", data: { count } });
-    } catch (error) {
-      next(error);
-    }
-  };
+// PATCH /activity-logs/:id/read
+export const markAsRead = asyncHandler(async (req: Request, res: Response) => {
+  const ok = await activityLogService.markAsRead(String(req.params.id), getUserId(req));
+  if (!ok) return res.status(404).json({ status: "error", message: "Không tìm thấy log" });
+  return res.status(200).json(ApiResponse.success({ id: req.params.id, isReadByMe: true }));
+});
 
-  // PATCH /api/activity-logs/:id/read
-  markAsRead = async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = String(req.params.id);
-      const log = await this.service.markAsRead(id);
-      if (!log) {
-        res.status(404).json({ status: "error", message: "Không tìm thấy log" });
-        return;
-      }
-      res.json({ status: "success", data: log });
-    } catch (error) {
-      next(error);
-    }
-  };
-
-  // PATCH /api/activity-logs/read-all
-  markAllAsRead = async (_req: Request, res: Response, next: NextFunction) => {
-    try {
-      const count = await this.service.markAllAsRead();
-      res.json({ status: "success", data: { updated: count } });
-    } catch (error) {
-      next(error);
-    }
-  };
-}
+// PATCH /activity-logs/read-all
+export const markAllAsRead = asyncHandler(async (req: Request, res: Response) => {
+  const updated = await activityLogService.markAllAsRead(getUserId(req));
+  return res.status(200).json(ApiResponse.success({ updated }));
+});

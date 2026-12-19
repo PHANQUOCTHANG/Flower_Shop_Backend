@@ -1,6 +1,8 @@
 import { Prisma, PrismaClient, Coupon, OrderStatus } from "@prisma/client";
 import AppError from "@/utils/appError";
 import { CreateCouponDto, UpdateCouponDto } from "./coupon.request";
+import { IActivityLogService } from "@/module/activity-log/activity-log.service";
+import { Actor } from "@/utils/actor";
 
 export interface CouponEvaluation {
   valid: boolean;
@@ -24,9 +26,9 @@ type Tx = Prisma.TransactionClient;
 
 export interface ICouponService {
   list(query: { page?: number; limit?: number; search?: string; status?: "active" | "inactive" | "expired" }): Promise<any>;
-  create(dto: CreateCouponDto): Promise<Coupon>;
-  update(id: string, dto: UpdateCouponDto): Promise<Coupon>;
-  remove(id: string): Promise<void>;
+  create(dto: CreateCouponDto, actor?: Actor): Promise<Coupon>;
+  update(id: string, dto: UpdateCouponDto, actor?: Actor): Promise<Coupon>;
+  remove(id: string, actor?: Actor): Promise<void>;
   // Kiểm tra mã cho preview / checkout (chưa ghi nhận lượt dùng)
   evaluate(code: string | undefined, ctx: CouponContext): Promise<CouponEvaluation>;
   // Ghi nhận lượt dùng trong transaction tạo đơn — tăng usedCount có điều kiện
@@ -36,7 +38,21 @@ export interface ICouponService {
 }
 
 export class CouponService implements ICouponService {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly activityLog?: IActivityLogService,
+  ) {}
+
+  private async audit(message: string, entityId: string, actor?: Actor) {
+    await this.activityLog?.record({
+      type: "COUPON_CHANGED",
+      message,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "coupon",
+      entityId,
+    });
+  }
 
   async list(query: { page?: number; limit?: number; search?: string; status?: "active" | "inactive" | "expired" }) {
     const page = Math.max(query.page ?? 1, 1);
@@ -61,10 +77,10 @@ export class CouponService implements ICouponService {
     return { data, total, page, limit, totalPages: Math.ceil(total / limit) };
   }
 
-  async create(dto: CreateCouponDto): Promise<Coupon> {
+  async create(dto: CreateCouponDto, actor?: Actor): Promise<Coupon> {
     const existing = await this.prisma.coupon.findUnique({ where: { code: dto.code } });
     if (existing) throw new AppError("Mã giảm giá đã tồn tại", 409);
-    return this.prisma.coupon.create({
+    const coupon = await this.prisma.coupon.create({
       data: {
         ...dto,
         description: dto.description ?? null,
@@ -73,9 +89,11 @@ export class CouponService implements ICouponService {
         usageLimit: dto.usageLimit ?? null,
       },
     });
+    await this.audit(`Tạo mã giảm giá ${coupon.code}`, coupon.id, actor);
+    return coupon;
   }
 
-  async update(id: string, dto: UpdateCouponDto): Promise<Coupon> {
+  async update(id: string, dto: UpdateCouponDto, actor?: Actor): Promise<Coupon> {
     const existing = await this.prisma.coupon.findUnique({ where: { id } });
     if (!existing) throw new AppError("Không tìm thấy mã giảm giá", 404);
     if (dto.code && dto.code !== existing.code) {
@@ -85,19 +103,23 @@ export class CouponService implements ICouponService {
     const start = dto.startDate ?? existing.startDate;
     const end = dto.endDate ?? existing.endDate;
     if (end <= start) throw new AppError("Ngày kết thúc phải sau ngày bắt đầu", 400);
-    return this.prisma.coupon.update({ where: { id }, data: dto });
+    const updated = await this.prisma.coupon.update({ where: { id }, data: dto });
+    await this.audit(`Sửa mã giảm giá ${updated.code}`, id, actor);
+    return updated;
   }
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, actor?: Actor): Promise<void> {
+    const existing = await this.prisma.coupon.findUnique({ where: { id } });
+    if (!existing) throw new AppError("Không tìm thấy mã giảm giá", 404);
     const used = await this.prisma.couponRedemption.count({ where: { couponId: id } });
     if (used > 0) {
       // Đã có đơn dùng mã → chỉ vô hiệu hoá để giữ lịch sử
       await this.prisma.coupon.update({ where: { id }, data: { isActive: false } });
+      await this.audit(`Vô hiệu hoá mã giảm giá ${existing.code} (đã có ${used} lượt dùng)`, id, actor);
       return;
     }
-    await this.prisma.coupon.delete({ where: { id } }).catch(() => {
-      throw new AppError("Không tìm thấy mã giảm giá", 404);
-    });
+    await this.prisma.coupon.delete({ where: { id } });
+    await this.audit(`Xoá mã giảm giá ${existing.code}`, id, actor);
   }
 
   async evaluate(code: string | undefined, ctx: CouponContext): Promise<CouponEvaluation> {

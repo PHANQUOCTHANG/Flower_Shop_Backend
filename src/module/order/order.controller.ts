@@ -90,6 +90,23 @@ export const getOrderDetail = asyncHandler(async (req: Request, res: Response) =
   return res.status(200).json(ApiResponse.success(data));
 });
 
+// [GET] /api/v1/orders/summary - Tổng quan đầu trang (đếm theo trạng thái + hôm nay)
+export const getSummary = asyncHandler(async (_req: Request, res: Response) => {
+  const data = await orderService.getSummary();
+  res.setHeader("Cache-Control", "no-store");
+  return res.status(200).json(ApiResponse.success(data));
+});
+
+// [GET] /api/v1/orders/export - CSV theo bộ lọc hiện tại
+export const exportOrders = asyncHandler(async (req: Request, res: Response) => {
+  const query: OrderQuery = normalizeQueryOrder(req.query);
+  const csv = await orderService.exportCsv(query);
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="don-hang-${stamp}.csv"`);
+  return res.status(200).send(csv);
+});
+
 // [GET] /api/v1/orders - Danh sách đơn hàng (admin)
 export const getAllOrders = asyncHandler(async (req: Request, res: Response) => {
   const query: OrderQuery = normalizeQueryOrder(req.query);
@@ -100,7 +117,9 @@ export const getAllOrders = asyncHandler(async (req: Request, res: Response) => 
 // [GET] /api/v1/orders/customers/list - Danh sách khách hàng (admin)
 export const getAllCustomers = asyncHandler(async (req: Request, res: Response) => {
   const query = normalizeQuery(req.query);
-  const result = await orderService.findAllCustomers({ ...query, tier: (req.query as any).tier });
+  const tier = Array.isArray(req.query.tier) ? String(req.query.tier[0]) : (req.query.tier as string | undefined);
+  const status = Array.isArray(req.query.status) ? String(req.query.status[0]) : (req.query.status as string | undefined);
+  const result = await orderService.findAllCustomers({ ...query, tier, status });
   return res.status(200).json(ApiResponse.paginate(result));
 });
 

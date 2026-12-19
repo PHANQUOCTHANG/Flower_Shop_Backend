@@ -1,5 +1,7 @@
 import AppError from "@/utils/appError";
-import { ICampaignRepository, CampaignQuery } from "./campaign.repository";
+import { ICampaignRepository, CampaignQuery, computeSalePrice } from "./campaign.repository";
+import { IActivityLogService } from "@/module/activity-log/activity-log.service";
+import { Actor } from "@/utils/actor";
 import { CreateCampaignDto, UpdateCampaignDto } from "./campaign.request";
 import { CampaignResponse } from "./campaign.response";
 import { IPaginatedResult } from "@/utils/query";
@@ -24,13 +26,13 @@ const ALLOWED_STATUS_TRANSITIONS: Record<string, string[]> = {
 };
 
 export interface ICampaignService {
-  createCampaign(data: CreateCampaignDto): Promise<CampaignResponse>;
+  createCampaign(data: CreateCampaignDto, actor?: Actor): Promise<CampaignResponse>;
   getCampaigns(query: CampaignQuery): Promise<IPaginatedResult<CampaignResponse>>;
   getCampaignById(id: string): Promise<CampaignResponse>;
-  updateCampaign(id: string, data: UpdateCampaignDto): Promise<CampaignResponse>;
-  deleteCampaign(id: string): Promise<void>;
-  restoreCampaign(id: string): Promise<CampaignResponse>;
-  updateCampaignStatus(id: string, status: string): Promise<CampaignResponse>;
+  updateCampaign(id: string, data: UpdateCampaignDto, actor?: Actor): Promise<CampaignResponse>;
+  deleteCampaign(id: string, actor?: Actor): Promise<void>;
+  restoreCampaign(id: string, actor?: Actor): Promise<CampaignResponse>;
+  updateCampaignStatus(id: string, status: string, actor?: Actor): Promise<CampaignResponse>;
   getActiveCampaign(): Promise<CampaignResponse | null>;
   getActiveCampaignItems(page: number, limit: number): Promise<any>;
   syncCampaignStatuses(): Promise<void>;
@@ -42,17 +44,72 @@ export class CampaignService implements ICampaignService {
   private readonly CACHE_TTL_DETAIL = 300; // 5 phút
   private readonly CACHE_TTL_ACTIVE = 120; // 2 phút — campaign active cần fresh hơn
 
-  constructor(private readonly campaignRepo: ICampaignRepository) {}
+  constructor(
+    private readonly campaignRepo: ICampaignRepository,
+    private readonly activityLog: IActivityLogService,
+  ) {}
+
+  private async audit(message: string, entityId: string | null, actor?: Actor, data?: object) {
+    await this.activityLog.record({
+      type: "CAMPAIGN_CHANGED",
+      message,
+      actorId: actor?.id ?? null,
+      actorType: actor?.type ?? "SYSTEM",
+      entityType: "campaign",
+      entityId,
+      data,
+    });
+  }
+
+  // Server tự tính salePrice từ giá hiện tại; từ chối giảm cố định ≥ giá; chặn chồng chiến dịch
+  private async prepareItems<T extends { productId: string; discountType: string; discountValue: number; limitQuantity?: number | null }>(
+    items: T[],
+    start: Date,
+    end: Date,
+    excludeCampaignId?: string,
+  ): Promise<(T & { salePrice: number })[]> {
+    const prices = await this.campaignRepo.getProductPrices(items.map((i) => i.productId));
+    const prepared = items.map((item) => {
+      const product = prices.get(item.productId);
+      if (!product) throw new AppError("Có sản phẩm không tồn tại hoặc đã bị xoá", 400);
+      if (item.discountType === "FIXED_AMOUNT" && item.discountValue >= product.price) {
+        throw new AppError(`"${product.name}": số tiền giảm phải nhỏ hơn giá bán (${product.price.toLocaleString("vi-VN")}đ)`, 400);
+      }
+      const salePrice = computeSalePrice(product.price, item.discountType, item.discountValue);
+      if (salePrice >= product.price) throw new AppError(`"${product.name}": giá sale phải thấp hơn giá gốc`, 400);
+      return { ...item, salePrice };
+    });
+
+    const overlaps = await this.campaignRepo.findOverlapping(items.map((i) => i.productId), start, end, excludeCampaignId);
+    if (overlaps.length > 0) {
+      const first = overlaps[0];
+      const name = prices.get(first.productId)?.name ?? first.productId;
+      throw new AppError(
+        `"${name}" đang thuộc chiến dịch "${first.campaignName}" có thời gian trùng. Một sản phẩm chỉ nằm trong một chiến dịch tại một thời điểm.`,
+        409,
+      );
+    }
+    return prepared;
+  }
 
   // [POST] Tạo chiến dịch mới
-  async createCampaign(data: CreateCampaignDto): Promise<CampaignResponse> {
-    if (new Date(data.endDate) <= new Date(data.startDate)) {
+  async createCampaign(data: CreateCampaignDto, actor?: Actor): Promise<CampaignResponse> {
+    const start = new Date(data.startDate);
+    const end = new Date(data.endDate);
+    if (end <= start) {
       throw new AppError("Ngày kết thúc phải lớn hơn ngày bắt đầu", 400);
     }
+    if ((data.status === "ACTIVE" || data.status === "SCHEDULED") && (!data.items || data.items.length === 0)) {
+      throw new AppError("Chiến dịch cần ít nhất một sản phẩm trước khi kích hoạt / đặt lịch", 400);
+    }
+    if (data.status === "ACTIVE") this._validateStatusTransition("DRAFT", "ACTIVE", start, end);
+    if (data.status === "SCHEDULED") this._validateStatusTransition("DRAFT", "SCHEDULED", start, end);
 
-    const campaign = await this.campaignRepo.create(data);
+    const items = data.items ? await this.prepareItems(data.items, start, end) : undefined;
+    const campaign = await this.campaignRepo.create({ ...data, items });
 
     await this._invalidateListCache();
+    await this.audit(`Tạo chiến dịch "${campaign.name}" (${items?.length ?? 0} sản phẩm)`, campaign.id, actor);
 
     return new CampaignResponse(campaign);
   }
@@ -88,7 +145,7 @@ export class CampaignService implements ICampaignService {
   }
 
   // [PUT] Cập nhật chiến dịch
-  async updateCampaign(id: string, data: UpdateCampaignDto): Promise<CampaignResponse> {
+  async updateCampaign(id: string, data: UpdateCampaignDto, actor?: Actor): Promise<CampaignResponse> {
     const existing = await this.campaignRepo.findById(id);
     if (!existing) throw new AppError("Không tìm thấy chiến dịch", 404);
 
@@ -104,49 +161,75 @@ export class CampaignService implements ICampaignService {
       this._validateStatusTransition(existing.status, data.status, effectiveStartDate, effectiveEndDate);
     }
 
+    let items: UpdateCampaignDto["items"];
     if (data.items) {
       this._validateItemsAgainstSold(existing.items, data.items);
+      items = await this.prepareItems(data.items, effectiveStartDate, effectiveEndDate, id);
+    } else if (data.startDate || data.endDate) {
+      // Đổi thời gian → kiểm tra lại chồng lấn với bộ sản phẩm hiện có
+      const overlaps = await this.campaignRepo.findOverlapping(
+        existing.items.map((i: any) => i.productId),
+        effectiveStartDate,
+        effectiveEndDate,
+        id,
+      );
+      if (overlaps.length > 0) {
+        throw new AppError(`Thời gian mới trùng với chiến dịch "${overlaps[0].campaignName}" trên cùng sản phẩm`, 409);
+      }
     }
 
-    const updated = await this.campaignRepo.update(id, data);
+    const nextStatus = data.status ?? existing.status;
+    const itemCount = items ? items.length : existing.items.length;
+    if ((nextStatus === "ACTIVE" || nextStatus === "SCHEDULED") && itemCount === 0) {
+      throw new AppError("Chiến dịch cần ít nhất một sản phẩm trước khi kích hoạt / đặt lịch", 400);
+    }
+
+    const updated = await this.campaignRepo.update(id, { ...data, items });
 
     await Promise.all([deleteCache(`${this.CACHE_KEY}:id:${id}`), this._invalidateListCache()]);
+    await this.audit(`Sửa chiến dịch "${updated.name}"`, id, actor, { fields: Object.keys(data) });
 
     return new CampaignResponse(updated);
   }
 
   // [PATCH] Đổi trạng thái nhanh (không cần gửi lại toàn bộ payload)
-  async updateCampaignStatus(id: string, status: string): Promise<CampaignResponse> {
+  async updateCampaignStatus(id: string, status: string, actor?: Actor): Promise<CampaignResponse> {
     const existing = await this.campaignRepo.findById(id);
     if (!existing) throw new AppError("Không tìm thấy chiến dịch", 404);
 
     if (status !== existing.status) {
       this._validateStatusTransition(existing.status, status, existing.startDate, existing.endDate);
     }
+    if ((status === "ACTIVE" || status === "SCHEDULED") && existing.items.length === 0) {
+      throw new AppError("Chiến dịch cần ít nhất một sản phẩm trước khi kích hoạt / đặt lịch", 400);
+    }
 
     const updated = await this.campaignRepo.update(id, { status } as UpdateCampaignDto);
 
     await Promise.all([deleteCache(`${this.CACHE_KEY}:id:${id}`), this._invalidateListCache()]);
+    await this.audit(`Chiến dịch "${updated.name}": ${existing.status} → ${status}`, id, actor, { from: existing.status, to: status });
 
     return new CampaignResponse(updated);
   }
 
   // [DELETE] Xóa (mềm) chiến dịch
-  async deleteCampaign(id: string): Promise<void> {
+  async deleteCampaign(id: string, actor?: Actor): Promise<void> {
     const existing = await this.campaignRepo.findById(id);
     if (!existing) throw new AppError("Không tìm thấy chiến dịch", 404);
 
     await this.campaignRepo.delete(id);
 
     await Promise.all([deleteCache(`${this.CACHE_KEY}:id:${id}`), this._invalidateListCache()]);
+    await this.audit(`Xoá chiến dịch "${existing.name}"`, id, actor);
   }
 
   // [PATCH] Khôi phục chiến dịch đã xóa mềm
-  async restoreCampaign(id: string): Promise<CampaignResponse> {
+  async restoreCampaign(id: string, actor?: Actor): Promise<CampaignResponse> {
     const restored = await this.campaignRepo.restore(id);
     if (!restored) throw new AppError("Không tìm thấy chiến dịch", 404);
 
     await Promise.all([deleteCache(`${this.CACHE_KEY}:id:${id}`), this._invalidateListCache()]);
+    await this.audit(`Khôi phục chiến dịch "${restored.name}"`, id, actor);
 
     return new CampaignResponse(restored);
   }

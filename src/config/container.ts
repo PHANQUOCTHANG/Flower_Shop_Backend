@@ -75,9 +75,18 @@ import {
   NotificationService,
 } from "@/module/notification/notification.service";
 import { DeliveryService, IDeliveryService } from "@/module/delivery/delivery.service";
+import { IReportRepository, ReportRepository } from "@/module/report/report.repository";
+import { IReportService, ReportService } from "@/module/report/report.service";
 import { ShippingService, IShippingService } from "@/module/shipping/shipping.service";
 import { CouponService, ICouponService } from "@/module/coupon/coupon.service";
 import { IOrderPricingService, OrderPricingService } from "@/module/order/pricing.service";
+
+// Nhật ký hoạt động (khai báo sớm — mọi service quản trị ghi audit qua đây)
+const activityLogRepository: IActivityLogRepository = new ActivityLogRepository(prisma);
+export const activityLogService: IActivityLogService = new ActivityLogService(activityLogRepository);
+
+// Email
+export const emailService: IEmailService = new EmailService();
 
 // Refresh Token (khai báo sớm — UserService cần để thu hồi phiên khi khoá/đổi quyền)
 export const refreshTokenRepository: IRefreshTokenRepository =
@@ -88,11 +97,13 @@ const userRepository: IUserRepository = new UserRepository(prisma);
 export const userService: IUserService = new UserService(
   userRepository,
   refreshTokenRepository,
+  emailService,
+  activityLogService,
 );
 
 // Campaign (khai báo sớm — giá sale dùng ở Product/Cart/Wishlist)
 const campaignRepository: ICampaignRepository = new CampaignRepository(prisma);
-export const campaignService: ICampaignService = new CampaignService(campaignRepository);
+export const campaignService: ICampaignService = new CampaignService(campaignRepository, activityLogService);
 export const salePricingService: ISalePricingService = new SalePricingService(campaignRepository);
 
 // Product
@@ -102,14 +113,13 @@ export const productService: IProductService = new ProductService(
   productRepository,
   imageService,
   salePricingService,
+  campaignRepository,
+  activityLogService,
 );
 
 // Category
 const categoryRepository: ICategoryRepository = new CategoryRepository(prisma);
-export const categoryService: ICategoryService = new CategoryService(categoryRepository);
-
-// Email
-export const emailService: IEmailService = new EmailService();
+export const categoryService: ICategoryService = new CategoryService(categoryRepository, activityLogService);
 
 // Otp
 const otpRepository: IOtpRepository = new OtpRepository(prisma);
@@ -134,15 +144,6 @@ export const cartService: ICartService = new CartService(
   salePricingService,
 );
 
-// ActivityLog (khai báo trước Order vì OrderService phụ thuộc vào nó)
-const activityLogRepository: IActivityLogRepository = new ActivityLogRepository(
-  prisma,
-);
-export const activityLogService: IActivityLogService = new ActivityLogService(
-  activityLogRepository,
-);
-
-
 // Thông báo (email qua hàng đợi)
 export const notificationService: INotificationService = new NotificationService(emailService);
 
@@ -153,7 +154,7 @@ export const zalopayService: IZalopayService = new ZalopayService();
 // GĐ3: giao hàng theo khung giờ, phí ship theo vùng, mã giảm giá, tính tiền đơn
 export const deliveryService: IDeliveryService = new DeliveryService();
 export const shippingService: IShippingService = new ShippingService(prisma);
-export const couponService: ICouponService = new CouponService(prisma);
+export const couponService: ICouponService = new CouponService(prisma, activityLogService);
 export const orderPricingService: IOrderPricingService = new OrderPricingService(
   salePricingService,
   shippingService,
@@ -201,5 +202,9 @@ const wishlistRepository: IWishlistRepository = new WishlistRepository(prisma);
 export const wishlistService: IWishlistService = new WishlistService(
   wishlistRepository,
 );
+
+// Báo cáo
+const reportRepository: IReportRepository = new ReportRepository(prisma);
+export const reportService: IReportService = new ReportService(reportRepository);
 
 

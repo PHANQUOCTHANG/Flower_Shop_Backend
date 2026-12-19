@@ -42,5 +42,21 @@ export const CategoryIdParamSchema = z.object({
   id: z.string().uuid("ID danh mục phải là UUID hợp lệ"),
 });
 
+// Kéo thả: thứ tự + cha mới của từng danh mục
+export const ReorderCategoriesSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        id: z.string().uuid(),
+        sortOrder: z.number().int().min(0),
+        parentId: z.string().uuid().nullable().optional(),
+      }),
+    )
+    .min(1)
+    .max(500),
+});
+
+export type ReorderCategoriesDto = z.infer<typeof ReorderCategoriesSchema>;
+
 export type CreateCategoryDto = z.infer<typeof CreateCategorySchema>;
 export type UpdateCategoryDto = z.infer<typeof UpdateCategorySchema>;

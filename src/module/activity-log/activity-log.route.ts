@@ -1,17 +1,16 @@
 import { Router } from "express";
-import { ActivityLogController } from "./activity-log.controller";
-import { activityLogService } from "@/config/container";
-import { requireRole } from "@/middleware/auth.middleware";
+import * as ctrl from "./activity-log.controller";
+import { requirePermission, PERMISSIONS } from "@/config/permissions";
 
 const router = Router();
-const controller = new ActivityLogController(activityLogService);
 
-// Chỉ ADMIN và STAFF mới có quyền xem activity log
-router.use(requireRole("ADMIN", "STAFF"));
+// Nhân viên có quyền xem nhật ký (ADMIN/STAFF theo ma trận quyền)
+router.use(requirePermission(PERMISSIONS.ACTIVITY_LOG_VIEW));
 
-router.get("/", controller.getAll);
-router.get("/unread-count", controller.getUnreadCount);
-router.patch("/read-all", controller.markAllAsRead);
-router.patch("/:id/read", controller.markAsRead);
+router.get("/", ctrl.getAll);
+router.get("/types", ctrl.getTypes);
+router.get("/unread-count", ctrl.getUnreadCount);
+router.patch("/read-all", ctrl.markAllAsRead);
+router.patch("/:id/read", ctrl.markAsRead);
 
 export default router;

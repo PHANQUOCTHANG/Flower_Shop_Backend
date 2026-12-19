@@ -7,6 +7,7 @@ import { requirePermission, PERMISSIONS } from "@/config/permissions";
 import { IdParamSchema, firstString } from "@/utils/validation";
 import { couponService } from "@/config/container";
 import { CreateCouponSchema, UpdateCouponSchema } from "./coupon.request";
+import { actorOf } from "@/utils/actor";
 
 const router = Router();
 
@@ -30,7 +31,7 @@ router.post(
   "/",
   validationMiddleware(CreateCouponSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    return res.status(201).json(ApiResponse.success(await couponService.create(req.body), "Đã tạo mã giảm giá"));
+    return res.status(201).json(ApiResponse.success(await couponService.create(req.body, actorOf(req)), "Đã tạo mã giảm giá"));
   }),
 );
 
@@ -39,7 +40,7 @@ router.patch(
   validationMiddleware(IdParamSchema, "params"),
   validationMiddleware(UpdateCouponSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    return res.status(200).json(ApiResponse.success(await couponService.update(req.params.id as string, req.body), "Đã cập nhật"));
+    return res.status(200).json(ApiResponse.success(await couponService.update(req.params.id as string, req.body, actorOf(req)), "Đã cập nhật"));
   }),
 );
 
@@ -47,7 +48,7 @@ router.delete(
   "/:id",
   validationMiddleware(IdParamSchema, "params"),
   asyncHandler(async (req: Request, res: Response) => {
-    await couponService.remove(req.params.id as string);
+    await couponService.remove(req.params.id as string, actorOf(req));
     return res.status(200).json(ApiResponse.success(null, "Đã xoá / vô hiệu hoá mã giảm giá"));
   }),
 );

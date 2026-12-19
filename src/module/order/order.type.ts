@@ -21,6 +21,9 @@ export interface OrderQuery extends BaseQuery {
   paymentMethod?: string;
   dateFrom?: string;
   dateTo?: string;
+  // Lọc theo ngày giao (YYYY-MM-DD) và theo khách hàng
+  deliveryDate?: string;
+  userId?: string;
 }
 
 const first = (value: unknown): string | undefined => {
@@ -47,5 +50,7 @@ export const normalizeQueryOrder = (query: any): OrderQuery => {
     paymentMethod: method && PAYMENT_METHODS.includes(method) ? method : undefined,
     dateFrom: first(query.dateFrom),
     dateTo: first(query.dateTo),
+    deliveryDate: /^\d{4}-\d{2}-\d{2}$/.test(first(query.deliveryDate) ?? "") ? first(query.deliveryDate) : undefined,
+    userId: first(query.userId),
   };
 };

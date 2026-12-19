@@ -10,6 +10,9 @@ export interface IProductRepository {
   // includeHidden = true: trả cả sản phẩm ẩn/nháp (admin, kiểm tra trùng slug)
   findBySlug(slug: string, includeHidden?: boolean): Promise<Product | null>;
   countReferences(id: string): Promise<{ orderItems: number; reviews: number }>;
+  findBySku(sku: string): Promise<Product | null>;
+  countCategories(ids: string[]): Promise<number>;
+  bulkUpdate(ids: string[], action: string, value?: string | boolean): Promise<number>;
   updateById(id: string, data: any): Promise<Product | null>;
   softDelete(id: string): Promise<void>;
   findGroupedByCategory(
@@ -33,9 +36,9 @@ export class ProductRepository implements IProductRepository {
       .toUpperCase()
       .replace(/[^A-Z]/g, "");
 
-    // Đếm số sản phẩm để tạo số thứ tự
-    const count = await this.prisma.product.count();
-    const sequentialNum = String(count + 1).padStart(6, "0");
+    // Sequence thay cho đếm số sản phẩm (đếm bị trùng khi đã xoá sản phẩm)
+    const [{ nextval }] = await this.prisma.$queryRaw<{ nextval: bigint }[]>`SELECT nextval('product_sku_seq')`;
+    const sequentialNum = String(Number(nextval)).padStart(6, "0");
 
     let sku = `${prefix || "PRD"}${sequentialNum}`;
     let isUnique = false;
@@ -194,6 +197,49 @@ export class ProductRepository implements IProductRepository {
   }
 
   // Số dòng đơn / đánh giá đang tham chiếu sản phẩm — dùng để chặn xoá cứng
+  async findBySku(sku: string): Promise<Product | null> {
+    return this.prisma.product.findFirst({ where: { sku } });
+  }
+
+  async countCategories(ids: string[]): Promise<number> {
+    return this.prisma.category.count({ where: { id: { in: ids }, deletedAt: null } });
+  }
+
+  // Thao tác hàng loạt — trả về số sản phẩm bị ảnh hưởng
+  async bulkUpdate(ids: string[], action: string, value?: string | boolean): Promise<number> {
+    const where: Prisma.ProductWhereInput = { id: { in: ids }, deletedAt: null };
+    switch (action) {
+      case "set_status": {
+        const r = await this.prisma.product.updateMany({ where, data: { status: String(value) } });
+        return r.count;
+      }
+      case "set_available": {
+        const r = await this.prisma.product.updateMany({ where, data: { isAvailable: !!value } });
+        return r.count;
+      }
+      case "soft_delete": {
+        const r = await this.prisma.product.updateMany({ where, data: { deletedAt: new Date() } });
+        return r.count;
+      }
+      case "add_category": {
+        const existing = await this.prisma.product.findMany({ where, select: { id: true } });
+        const r = await this.prisma.productCategory.createMany({
+          data: existing.map((p) => ({ productId: p.id, categoryId: String(value) })),
+          skipDuplicates: true,
+        });
+        return r.count;
+      }
+      case "remove_category": {
+        const r = await this.prisma.productCategory.deleteMany({
+          where: { productId: { in: ids }, categoryId: String(value) },
+        });
+        return r.count;
+      }
+      default:
+        return 0;
+    }
+  }
+
   async countReferences(id: string): Promise<{ orderItems: number; reviews: number }> {
     const [orderItems, reviews] = await Promise.all([
       this.prisma.orderItem.count({ where: { productId: id } }),
@@ -324,13 +370,11 @@ export class ProductRepository implements IProductRepository {
   }
 
   // Xóa mềm sản phẩm
+  // Xoá mềm — giữ nguyên status để khôi phục trả về đúng trạng thái trước đó
   async softDelete(id: string): Promise<void> {
     await this.prisma.product.update({
       where: { id },
-      data: {
-        deletedAt: new Date(),
-        status: "hidden",
-      },
+      data: { deletedAt: new Date() },
     });
   }
 
@@ -350,10 +394,7 @@ export class ProductRepository implements IProductRepository {
     try {
       return await this.prisma.product.update({
         where: { id },
-        data: {
-          deletedAt: null,
-          status: "active",
-        },
+        data: { deletedAt: null },
       });
     } catch (error: any) {
       if (error.code === "P2025") return null;
