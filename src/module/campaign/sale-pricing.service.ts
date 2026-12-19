@@ -1,5 +1,5 @@
 import { ICampaignRepository } from "./campaign.repository";
-import { getCache, setCache, CACHE_NULL, isCacheNull } from "@/utils/cache";
+import { getOrSetCache } from "@/utils/cache";
 
 export interface ActiveSaleInfo {
   campaignId: string;
@@ -32,17 +32,18 @@ export class SalePricingService implements ISalePricingService {
   constructor(private readonly campaignRepo: ICampaignRepository) {}
 
   async getActiveSaleMap(): Promise<Map<string, ActiveSaleInfo>> {
-    const cached = await getCache<Record<string, ActiveSaleInfo> | typeof CACHE_NULL>(ACTIVE_SALE_CACHE_KEY);
-    if (cached) {
-      if (isCacheNull(cached)) return new Map();
-      return new Map(Object.entries(cached as Record<string, ActiveSaleInfo>));
-    }
+    // Key nóng nhất hệ thống (mọi API có giá) — getOrSetCache đảm bảo hết hạn chỉ 1 request xuống DB.
+    // Không có chiến dịch → cache CACHE_NULL (chống Penetration).
+    const map = await getOrSetCache(ACTIVE_SALE_CACHE_KEY, () => this.loadActiveSaleMap(), {
+      ttl: CACHE_TTL,
+      nullTtl: CACHE_TTL,
+    });
+    return new Map(Object.entries(map ?? {}));
+  }
 
+  private async loadActiveSaleMap(): Promise<Record<string, ActiveSaleInfo> | null> {
     const campaign = await this.campaignRepo.findActiveCampaign();
-    if (!campaign) {
-      await setCache(ACTIVE_SALE_CACHE_KEY, CACHE_NULL, CACHE_TTL);
-      return new Map();
-    }
+    if (!campaign) return null;
 
     const map: Record<string, ActiveSaleInfo> = {};
     for (const item of campaign.items ?? []) {
@@ -59,8 +60,7 @@ export class SalePricingService implements ISalePricingService {
       };
     }
 
-    await setCache(ACTIVE_SALE_CACHE_KEY, map, CACHE_TTL);
-    return new Map(Object.entries(map));
+    return map;
   }
 
   async decorate<T extends { id: string; price: number }>(products: T[]): Promise<(T & SaleDecoration)[]> {

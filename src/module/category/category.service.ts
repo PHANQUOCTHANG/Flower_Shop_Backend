@@ -3,7 +3,7 @@ import AppError from "@/utils/appError";
 import { ICategoryRepository } from "./category.repository";
 import { CategoryResponseDto } from "./category.response";
 import { CreateCategoryDto, UpdateCategoryDto, ReorderCategoriesDto } from "./category.request";
-import { getCache, setCache, deleteCache, deleteCacheByPattern } from "@/utils/cache";
+import { deleteCache, deleteCacheByPattern, getOrSetCache } from "@/utils/cache";
 import { AIService } from "@/module/chat/ai.service";
 import { IActivityLogService } from "@/module/activity-log/activity-log.service";
 import { Actor } from "@/utils/actor";
@@ -92,23 +92,24 @@ export class CategoryService implements ICategoryService {
 
   async findAll(query: any, isAdmin = false): Promise<any> {
     const cacheKey = `${this.CACHE_KEY}:all:${isAdmin ? "admin" : "public"}:${JSON.stringify(query)}`;
-    const cached = await getCache<any>(cacheKey);
-    if (cached) return cached;
-
-    const result = await this.categoryRepo.findAll(query, !isAdmin);
-    const response = { ...result, data: CategoryResponseDto.fromList(result.data) };
-    await setCache(cacheKey, response, this.CACHE_TTL_LIST);
-    return response;
+    return getOrSetCache(
+      cacheKey,
+      async () => {
+        const result = await this.categoryRepo.findAll(query, !isAdmin);
+        return { ...result, data: CategoryResponseDto.fromList(result.data) };
+      },
+      { ttl: this.CACHE_TTL_LIST },
+    );
   }
 
   async findTree(isAdmin = false): Promise<CategoryResponseDto[]> {
     const cacheKey = `${this.CACHE_KEY}:tree:${isAdmin ? "admin" : "public"}`;
-    const cached = await getCache<CategoryResponseDto[]>(cacheKey);
-    if (cached) return cached;
-    const flat = await this.categoryRepo.findAllFlat(!isAdmin);
-    const tree = CategoryResponseDto.toTree(flat);
-    await setCache(cacheKey, tree, this.CACHE_TTL_LIST);
-    return tree;
+    const tree = await getOrSetCache(
+      cacheKey,
+      async () => CategoryResponseDto.toTree(await this.categoryRepo.findAllFlat(!isAdmin)),
+      { ttl: this.CACHE_TTL_LIST },
+    );
+    return tree ?? [];
   }
 
   async findById(id: string): Promise<CategoryResponseDto> {
@@ -119,12 +120,16 @@ export class CategoryService implements ICategoryService {
 
   async findBySlug(slug: string): Promise<CategoryResponseDto> {
     const cacheKey = `${this.CACHE_KEY}:slug:${slug}`;
-    const cached = await getCache<CategoryResponseDto>(cacheKey);
-    if (cached) return cached;
-    const category = await this.categoryRepo.findBySlug(slug, true);
-    if (!category) throw new AppError("Không tìm thấy danh mục", 404);
-    const dto = CategoryResponseDto.from(category);
-    await setCache(cacheKey, dto, this.CACHE_TTL_DETAIL);
+    // Slug không tồn tại → cache CACHE_NULL 30s (chống Penetration)
+    const dto = await getOrSetCache(
+      cacheKey,
+      async () => {
+        const category = await this.categoryRepo.findBySlug(slug, true);
+        return category ? CategoryResponseDto.from(category) : null;
+      },
+      { ttl: this.CACHE_TTL_DETAIL, nullTtl: 30 },
+    );
+    if (!dto) throw new AppError("Không tìm thấy danh mục", 404);
     return dto;
   }
 

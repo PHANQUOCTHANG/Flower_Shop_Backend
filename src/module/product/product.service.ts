@@ -8,14 +8,7 @@ import { IActivityLogService } from "@/module/activity-log/activity-log.service"
 import { Actor } from "@/utils/actor";
 import { ProductQuery } from "@/module/product/product.type";
 import { IImageService } from "@/module/product/image.service";
-import {
-  getCache,
-  setCache,
-  deleteCache,
-  deleteCacheByPattern,
-  CACHE_NULL,
-  isCacheNull,
-} from "@/utils/cache";
+import { deleteCache, deleteCacheByPattern, getOrSetCache } from "@/utils/cache";
 import { AIService } from "@/module/chat/ai.service";
 import { sanitizeProductHtml, stripHtml } from "@/utils/sanitizeHtml";
 import { ISalePricingService } from "@/module/campaign/sale-pricing.service";
@@ -194,26 +187,24 @@ export class ProductService implements IProductService {
 
     // Tạo cache key từ query parameters (tách khoá admin/khách để không lẫn dữ liệu)
     const cacheKey = `${this.CACHE_KEY}:list:${isAdmin ? "admin" : "public"}:${JSON.stringify(effectiveQuery)}`;
-    const cached = await getCache<any>(cacheKey);
-    if (cached) return this.withSale(cached);
 
-    // Lấy từ DB nếu không có cache
-    const result = await this.productRepo.findAll(effectiveQuery, isAdmin);
-    const response = {
-      ...result,
-      data: ProductResponseDto.fromList(result.data),
-    };
+    // Tìm kiếm/lọc: cache ngắn hơn
+    const ttl =
+      query.search || (query.category && query.category.length > 0)
+        ? this.CACHE_TTL_SEARCH
+        : this.CACHE_TTL_LIST;
 
-    // Xác định TTL dựa trên tính chất của query
-    let ttl = this.CACHE_TTL_LIST;
-    if (query.search || (query.category && query.category.length > 0)) {
-      ttl = this.CACHE_TTL_SEARCH; // Tìm kiếm/lọc: cache ngắn hơn
-    }
+    // Cache KHÔNG kèm giá sale — ghép sau để hết chiến dịch là hết giá ngay
+    const response = await getOrSetCache(
+      cacheKey,
+      async () => {
+        const result = await this.productRepo.findAll(effectiveQuery, isAdmin);
+        return { ...result, data: ProductResponseDto.fromList(result.data) };
+      },
+      { ttl },
+    );
 
-    // Lưu cache (KHÔNG kèm giá sale — ghép sau để hết chiến dịch là hết giá ngay)
-    await setCache(cacheKey, response, ttl);
-
-    return this.withSale(response);
+    return this.withSale(response!);
   }
 
   // Ghép giá sale hiệu lực vào kết quả danh sách
@@ -225,23 +216,16 @@ export class ProductService implements IProductService {
   async findById(id: string): Promise<ProductResponseDto> {
     // Kiểm tra cache trước
     const cacheKey = `${this.CACHE_KEY}:id:${id}`;
-    const cached = await getCache<ProductResponseDto | typeof CACHE_NULL>(cacheKey);
-    if (cached) {
-      if (isCacheNull(cached)) throw new AppError("Không tìm thấy sản phẩm", 404);
-      return this.salePricing.decorateOne(cached as ProductResponseDto);
-    }
-
-    // Lấy từ DB nếu không có trong cache
-    const product = await this.productRepo.findById(id);
-    if (!product) {
-      await setCache(cacheKey, CACHE_NULL, this.CACHE_TTL_NOT_FOUND);
-      throw new AppError("Không tìm thấy sản phẩm", 404);
-    }
-
-    const response = ProductResponseDto.from(product);
-
-    // Lưu cache (15 phút - chi tiết sản phẩm ít thay đổi)
-    await setCache(cacheKey, response, this.CACHE_TTL_DETAIL);
+    // Không tồn tại → cache CACHE_NULL ngắn (chống Penetration)
+    const response = await getOrSetCache(
+      cacheKey,
+      async () => {
+        const product = await this.productRepo.findById(id);
+        return product ? ProductResponseDto.from(product) : null;
+      },
+      { ttl: this.CACHE_TTL_DETAIL, nullTtl: this.CACHE_TTL_NOT_FOUND },
+    );
+    if (!response) throw new AppError("Không tìm thấy sản phẩm", 404);
 
     return this.salePricing.decorateOne(response);
   }
@@ -250,23 +234,16 @@ export class ProductService implements IProductService {
   async findBySlug(slug: string, isAdmin = false): Promise<ProductResponseDto> {
     // Kiểm tra cache
     const cacheKey = `${this.CACHE_KEY}:slug:${isAdmin ? "admin" : "public"}:${slug}`;
-    const cached = await getCache<ProductResponseDto | typeof CACHE_NULL>(cacheKey);
-    if (cached) {
-      if (isCacheNull(cached)) throw new AppError("Không tìm thấy sản phẩm", 404);
-      return this.salePricing.decorateOne(cached as ProductResponseDto);
-    }
-
-    // Truy vấn từ DB (khách: chỉ sản phẩm active)
-    const product = await this.productRepo.findBySlug(slug, isAdmin);
-    if (!product) {
-      await setCache(cacheKey, CACHE_NULL, this.CACHE_TTL_NOT_FOUND);
-      throw new AppError("Không tìm thấy sản phẩm", 404);
-    }
-
-    const response = ProductResponseDto.from(product);
-
-    // Cập nhật cache (15 phút - chi tiết sản phẩm ít thay đổi)
-    await setCache(cacheKey, response, this.CACHE_TTL_DETAIL);
+    // Không tồn tại → cache CACHE_NULL ngắn (chống Penetration)
+    const response = await getOrSetCache(
+      cacheKey,
+      async () => {
+        const product = await this.productRepo.findBySlug(slug, isAdmin);
+        return product ? ProductResponseDto.from(product) : null;
+      },
+      { ttl: this.CACHE_TTL_DETAIL, nullTtl: this.CACHE_TTL_NOT_FOUND },
+    );
+    if (!response) throw new AppError("Không tìm thấy sản phẩm", 404);
 
     return this.salePricing.decorateOne(response);
   }
@@ -435,18 +412,18 @@ export class ProductService implements IProductService {
   // Lấy sản phẩm nhóm theo danh mục
   async findGroupedByCategory(limit: number): Promise<any> {
     const cacheKey = `${this.CACHE_KEY}:grouped:${limit}`;
-    const cached = await getCache<any>(cacheKey);
-    if (cached) return this.decorateGroups(cached);
-
-    const result = await this.productRepo.findGroupedByCategory(limit);
-    
-    const response = result.map(group => ({
-      category: group.category,
-      products: ProductResponseDto.fromList(group.products)
-    }));
-
-    await setCache(cacheKey, response, this.CACHE_TTL_LIST);
-    return this.decorateGroups(response);
+    const response = await getOrSetCache(
+      cacheKey,
+      async () => {
+        const result = await this.productRepo.findGroupedByCategory(limit);
+        return result.map((group) => ({
+          category: group.category,
+          products: ProductResponseDto.fromList(group.products),
+        }));
+      },
+      { ttl: this.CACHE_TTL_LIST },
+    );
+    return this.decorateGroups(response!);
   }
 
   private async decorateGroups(groups: { category: any; products: ProductResponseDto[] }[]) {

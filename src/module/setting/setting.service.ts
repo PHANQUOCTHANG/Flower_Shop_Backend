@@ -1,6 +1,6 @@
 import settingRepository from "./setting.repository";
 import { AIService } from "@/module/chat/ai.service";
-import { getCache, setCache, deleteCache } from "@/utils/cache";
+import { deleteCache, getOrSetCache } from "@/utils/cache";
 import AppError from "@/utils/appError";
 import {
   SETTING_DEFINITIONS,
@@ -18,17 +18,19 @@ class SettingService {
 
   // Toàn bộ cài đặt (admin) — khoá chưa có trong DB lấy giá trị mặc định
   async getAllSettings(): Promise<Record<string, unknown>> {
-    const cached = await getCache<Record<string, unknown>>(this.CACHE_KEY);
-    if (cached) return cached;
-
-    const stored = await settingRepository.getAll();
-    const merged: Record<string, unknown> = {};
-    for (const key of SETTING_KEYS) {
-      merged[key] = stored[key] ?? DEFAULT_SETTINGS[key];
-    }
-
-    await setCache(this.CACHE_KEY, merged, this.CACHE_TTL);
-    return merged;
+    const merged = await getOrSetCache(
+      this.CACHE_KEY,
+      async () => {
+        const stored = await settingRepository.getAll();
+        const result: Record<string, unknown> = {};
+        for (const key of SETTING_KEYS) {
+          result[key] = stored[key] ?? DEFAULT_SETTINGS[key];
+        }
+        return result;
+      },
+      { ttl: this.CACHE_TTL },
+    );
+    return merged!;
   }
 
   // Cài đặt công khai cho storefront
